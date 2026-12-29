@@ -43,6 +43,7 @@ ADMIN_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("set_olt_delay", "Toggle humanizer on/off for an OLT"),
     BotCommand("set_group_delay", "Set group delay on/off/seconds"),
     BotCommand("add_olt", "Verify & add an OLT device"),
+    BotCommand("set_olt_web", "Set HSGQ OLT Web API login for MAC table"),
     BotCommand("edit_olt", "Edit an existing OLT"),
     BotCommand("olts", "List configured OLTs"),
     BotCommand("remove_olt", "Remove an OLT device"),
@@ -159,6 +160,7 @@ def build_telegram_app(
     app.add_handler(CommandHandler("status", handlers.handle_status))
     app.add_handler(CommandHandler("olts", handlers.handle_olts))
     app.add_handler(CommandHandler("add_olt", handlers.handle_add_olt))
+    app.add_handler(CommandHandler("set_olt_web", handlers.handle_set_olt_web))
     app.add_handler(CommandHandler("edit_olt", handlers.handle_edit_olt))
     app.add_handler(CommandHandler("remove_olt", handlers.handle_remove_olt))
     app.add_handler(CommandHandler("add_mikrotik", handlers.handle_add_mikrotik))

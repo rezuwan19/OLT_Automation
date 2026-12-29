@@ -16,6 +16,8 @@ import base64
 import hashlib
 import logging
 import re
+import ssl
+import time
 from typing import Any
 
 import httpx
@@ -486,8 +488,16 @@ class HSGQEPONDriver(BaseOLTDriver):
         }
 
         paths = (self.web_mac_path,) if self.web_mac_path else _DEFAULT_WEB_MAC_PATHS
+        verify: bool | ssl.SSLContext = False
+        if self.web_use_https:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+            verify = ctx
+
         try:
-            async with httpx.AsyncClient(verify=False, timeout=self.timeout + 5.0) as client:
+            async with httpx.AsyncClient(verify=verify, timeout=self.timeout + 10.0) as client:
                 login_resp = await client.post(
                     f"{base_url}/userlogin?form=login",
                     json=login_payload,
@@ -500,15 +510,33 @@ class HSGQEPONDriver(BaseOLTDriver):
 
                 headers = {"X-Token": token}
                 rows: list[dict[str, Any]] = []
-                for path in paths:
-                    resp = await client.get(f"{base_url}{path}", headers=headers)
-                    if resp.status_code != 200:
-                        continue
-                    payload = resp.json()
-                    data = payload.get("data") if isinstance(payload, dict) else payload
-                    if isinstance(data, list) and data:
-                        rows = [r for r in data if isinstance(r, dict)]
-                        break
+                if not self.web_mac_path:
+                    # Live-verified HSGQ-XE04R flow: trigger /pon_mac?form=table then read /pon_mac_table?t=<ms>
+                    try:
+                        await client.get(f"{base_url}/pon_mac?form=table", headers=headers)
+                        ts = int(time.time() * 1000)
+                        pm_resp = await client.get(
+                            f"{base_url}/pon_mac_table?t={ts}",
+                            headers=headers,
+                        )
+                        if pm_resp.status_code == 200:
+                            payload = pm_resp.json()
+                            data = payload.get("data") if isinstance(payload, dict) else payload
+                            if isinstance(data, list) and data:
+                                rows = [r for r in data if isinstance(r, dict)]
+                    except (httpx.HTTPError, ValueError, OSError):
+                        pass
+
+                if not rows:
+                    for path in paths:
+                        resp = await client.get(f"{base_url}{path}", headers=headers)
+                        if resp.status_code != 200:
+                            continue
+                        payload = resp.json()
+                        data = payload.get("data") if isinstance(payload, dict) else payload
+                        if isinstance(data, list) and data:
+                            rows = [r for r in data if isinstance(r, dict)]
+                            break
         except (httpx.HTTPError, ValueError, OSError) as exc:
             logger.warning("HSGQ Web API MAC table fetch failed on %s: %s", self.host, exc)
             return []

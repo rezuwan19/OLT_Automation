@@ -125,13 +125,18 @@ class SyncService:
             driver_key = brand_lower
         else:
             driver_key = f"{olt.brand}_{olt.technology}".lower()
-        return self._driver_factory(
-            driver_key,
-            host=olt.host,
-            port=olt.snmp_port,
-            community=olt.snmp_community_ro,
-            timeout=settings.olt_snmp_timeout_seconds,
-        )
+        kwargs: dict[str, Any] = {
+            "host": olt.host,
+            "port": olt.snmp_port,
+            "community": olt.snmp_community_ro,
+            "timeout": settings.olt_snmp_timeout_seconds,
+        }
+        if driver_key == "hsgq_epon" and getattr(olt, "web_username", None):
+            kwargs["web_port"] = olt.web_port
+            kwargs["web_use_https"] = bool(getattr(olt, "web_use_https", True))
+            kwargs["web_username"] = olt.web_username
+            kwargs["web_password"] = olt.web_password_enc
+        return self._driver_factory(driver_key, **kwargs)
 
     async def sync_olt(
         self,

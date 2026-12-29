@@ -823,6 +823,10 @@ async def update_olt(
     host: str | None = None,
     snmp_port: int | None = None,
     snmp_community: str | None = None,
+    web_port: int | None = None,
+    web_use_https: bool | None = None,
+    web_username: str | None = None,
+    web_password: str | None = None,
     humanizer_enabled: bool | None = None,
     is_active: bool | None = None,
 ) -> OLT | None:
@@ -842,6 +846,14 @@ async def update_olt(
         olt.snmp_port = snmp_port
     if snmp_community is not None:
         olt.snmp_community_ro = snmp_community
+    if web_port is not None:
+        olt.web_port = web_port
+    if web_use_https is not None:
+        olt.web_use_https = web_use_https
+    if web_username is not None:
+        olt.web_username = web_username.strip()
+    if web_password is not None:
+        olt.web_password_enc = web_password
     if humanizer_enabled is not None:
         olt.humanizer_enabled = humanizer_enabled
     if is_active is not None:

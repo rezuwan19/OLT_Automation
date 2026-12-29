@@ -201,6 +201,7 @@ class TelegramBotHandlers:
                 "• <code>/groups</code> — List authorized groups, VLANs &amp; latency mode\n\n"
                 "<b>OLT &amp; MikroTik Management:</b>\n"
                 "• <code>/add_olt &lt;name&gt; &lt;brand&gt; &lt;host&gt; [snmp_port] [community]</code>\n"
+                "• <code>/set_olt_web &lt;name_or_id&gt; &lt;web_port&gt; &lt;user&gt; &lt;pass&gt; [https|http]</code>\n"
                 "• <code>/edit_olt &lt;name_or_id&gt; &lt;name|host|port|community|brand|delay|active&gt; &lt;value&gt;</code>\n"
                 "• <code>/set_olt_delay &lt;name_or_id&gt; &lt;on|off&gt;</code>\n"
                 "• <code>/remove_olt &lt;name_or_id&gt;</code>\n"
@@ -810,6 +811,70 @@ class TelegramBotHandlers:
             update,
             f"✅ Updated Group <b>{escape(group.title or str(chat_id))}</b> "
             f"(<code>{chat_id}</code>) → <code>{mode_str}</code>",
+        )
+
+    async def handle_set_olt_web(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/set_olt_web <name_or_id> <web_port> <username> <password> [https|http]`."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) < 4 or len(args) > 5:
+            await self._reply_html(
+                update,
+                "⚠️ Usage: <code>/set_olt_web &lt;name_or_id&gt; &lt;web_port&gt; &lt;username&gt; &lt;password&gt; [https|http]</code>",
+            )
+            return
+
+        target = args[0].strip()
+        try:
+            web_port = int(args[1].strip())
+            if not (1 <= web_port <= 65535):
+                raise ValueError
+        except ValueError:
+            await self._reply_html(update, "⚠️ web_port must be an integer 1-65535.")
+            return
+
+        web_username = args[2].strip()
+        web_password = args[3]
+        web_use_https = True
+        if len(args) == 5:
+            scheme = args[4].strip().lower()
+            if scheme in {"http", "no", "false", "0"}:
+                web_use_https = False
+            elif scheme in {"https", "yes", "true", "1", "ssl"}:
+                web_use_https = True
+            else:
+                await self._reply_html(update, "⚠️ Scheme must be <code>https</code> or <code>http</code>.")
+                return
+
+        async with self._session_factory() as session:
+            olt = await update_olt(
+                session,
+                target,
+                web_port=web_port,
+                web_use_https=web_use_https,
+                web_username=web_username,
+                web_password=web_password,
+            )
+
+        if olt is None:
+            await self._reply_html(update, f"❓ OLT <code>{escape(target)}</code> not found.")
+            return
+
+        scheme_label = "https" if web_use_https else "http"
+        await self._reply_html(
+            update,
+            f"✅ <b>OLT Web API Credentials Saved</b>\n"
+            f"• <b>OLT:</b> <code>{escape(olt.name)}</code>\n"
+            f"• <b>URL:</b> <code>{scheme_label}://{escape(olt.host)}:{web_port}</code>\n"
+            f"• <b>Username:</b> <code>{escape(web_username)}</code>\n"
+            f"• <b>Password:</b> <code>********</code>\n"
+            "Run <code>/sync</code> to pull PON MAC bindings.",
         )
 
     async def handle_edit_olt(

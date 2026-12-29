@@ -149,6 +149,10 @@ def _apply_sqlite_column_migrations(conn: Connection) -> None:
     migrations: dict[str, list[tuple[str, str]]] = {
         "olts": [
             ("humanizer_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+            ("web_port", "INTEGER"),
+            ("web_use_https", "BOOLEAN NOT NULL DEFAULT 1"),
+            ("web_username", "VARCHAR(100)"),
+            ("web_password_enc", "VARCHAR(512)"),
         ],
         "telegram_groups": [
             ("humanizer_enabled", "BOOLEAN NOT NULL DEFAULT 1"),

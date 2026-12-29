@@ -7,11 +7,13 @@ from typing import Any
 
 from olt_auto.drivers.base import BaseOLTDriver
 from olt_auto.drivers.cdata_epon import CDataEPONDriver
+from olt_auto.drivers.hsgq_epon import HSGQEPONDriver
 from olt_auto.drivers.vsol_epon import VSOLEPONDriver
 
 PLANNED_BRANDS: tuple[str, ...] = (
     "cdata_epon",
     "vsol_epon",
+    "hsgq_epon",
     "bdcom_epon",
     "cdata_gpon",
 )
@@ -73,3 +75,4 @@ def list_supported_brands() -> list[str]:
 
 register_driver("cdata_epon", CDataEPONDriver)
 register_driver("vsol_epon", VSOLEPONDriver)
+register_driver("hsgq_epon", HSGQEPONDriver)

@@ -13,6 +13,14 @@ from olt_auto.drivers.cdata_epon import (
     scale_centi,
     unpack_device_index,
 )
+from olt_auto.drivers.hsgq_epon import (
+    HSGQEPONDriver,
+    HSGQSNMPError,
+    decode_hsgq_index,
+    encode_hsgq_index,
+    scale_hsgq_centi,
+    scale_hsgq_voltage_mv,
+)
 from olt_auto.drivers.registry import (
     PLANNED_BRANDS,
     UnsupportedOLTBrandError,
@@ -35,13 +43,17 @@ __all__ = [
     "BaseOLTDriver",
     "CDataEPONDriver",
     "CDataSNMPError",
+    "HSGQEPONDriver",
+    "HSGQSNMPError",
     "MacBindingRecord",
     "OnuRecord",
     "PonPortRecord",
     "UnsupportedOLTBrandError",
     "VSOLEPONDriver",
     "VSOLSNMPError",
+    "decode_hsgq_index",
     "driver",
+    "encode_hsgq_index",
     "get_driver",
     "get_driver_class",
     "list_supported_brands",
@@ -51,5 +63,7 @@ __all__ = [
     "parse_vsol_voltage_mv",
     "register_driver",
     "scale_centi",
+    "scale_hsgq_centi",
+    "scale_hsgq_voltage_mv",
     "unpack_device_index",
 ]

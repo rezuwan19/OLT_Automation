@@ -286,6 +286,8 @@ _BRAND_ALIASES: dict[str, str] = {
     "cdata": "cdata_epon",
     "vsol": "vsol_epon",
     "v_sol": "vsol_epon",
+    "hsgq": "hsgq_epon",
+    "hsgq_xe04r": "hsgq_epon",
 }
 
 

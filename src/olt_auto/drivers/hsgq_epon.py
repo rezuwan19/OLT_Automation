@@ -508,7 +508,7 @@ class HSGQEPONDriver(BaseOLTDriver):
                     logger.warning("HSGQ Web API login on %s returned no X-Token", self.host)
                     return []
 
-                headers = {"X-Token": token}
+                headers = {"X-Token": token, "Connection": "close"}
                 rows: list[dict[str, Any]] = []
                 sw_vlan_by_mac: dict[str, int] = {}
                 if not self.web_mac_path:
@@ -528,8 +528,9 @@ class HSGQEPONDriver(BaseOLTDriver):
                     except (httpx.HTTPError, ValueError, OSError):
                         pass
 
-                    # Enrich real customer VLANs from /sw_mac_table (pon_mac_table often reports untagged vlan_id=1)
+                    # Enrich real customer VLANs from /switch_mac?form=table -> /sw_mac_table?t=<ms>
                     try:
+                        await client.get(f"{base_url}/switch_mac?form=table", headers=headers)
                         ts2 = int(time.time() * 1000)
                         sw_resp = await client.get(
                             f"{base_url}/sw_mac_table?t={ts2}",
@@ -667,7 +668,7 @@ class HSGQEPONDriver(BaseOLTDriver):
                 if not token:
                     return (0, ["HSGQ Web API login failed (no X-Token returned)."])
 
-                headers = {"X-Token": token}
+                headers = {"X-Token": token, "Connection": "close"}
                 for pon_id, onu_id, target_name in updates:
                     body = {
                         "method": "set",

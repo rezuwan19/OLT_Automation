@@ -55,6 +55,7 @@ class FullSyncReport:
     olt_results: list[OltSyncResult]
     duration_s: float
     errors: list[str]
+    onu_names_updated: int = 0
 
 
 class SyncService:
@@ -362,6 +363,31 @@ class SyncService:
             if res.status == "failed" and res.error_message:
                 errors.append(f"OLT {res.olt_name}: {res.error_message}")
 
+        # Auto-correct shifted/mismatched ONU names on ANT Bogura / Office HSGQ OLTs
+        onu_names_updated = 0
+        async with self._session_factory() as session:
+            office_hsgq_olts = (
+                await session.execute(select(OLT).where(OLT.is_active.is_(True)))
+            ).scalars().all()
+            auto_name_olt_ids = [
+                o.id
+                for o in office_hsgq_olts
+                if o.brand.lower() == "hsgq_epon"
+                and is_zero_latency_label(o.name)
+                and bool(getattr(o, "web_username", None))
+                and bool(getattr(o, "web_password_enc", None))
+            ]
+
+        for olt_id in auto_name_olt_ids:
+            try:
+                name_res = await self.sync_hsgq_onu_names(olt_id)
+                onu_names_updated += int(name_res.get("updated", 0))
+                for err in name_res.get("errors", []) or []:
+                    errors.append(f"ONU Name Sync ({name_res.get('olt_name', olt_id)}): {err}")
+            except Exception as exc:
+                logger.exception("Auto ONU name sync failed for olt_id=%s", olt_id)
+                errors.append(f"ONU Name Sync (olt_id={olt_id}): {exc}")
+
         duration_s = round(time.monotonic() - started, 3)
         return FullSyncReport(
             total_ppp_users=total_ppp_users,
@@ -369,6 +395,7 @@ class SyncService:
             olt_results=olt_results,
             duration_s=duration_s,
             errors=errors,
+            onu_names_updated=onu_names_updated,
         )
 
     async def sync_hsgq_onu_names(

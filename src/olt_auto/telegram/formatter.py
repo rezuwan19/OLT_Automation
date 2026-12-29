@@ -279,6 +279,11 @@ def format_sync_report(report: Any) -> str:
         f"• <b>MikroTik PPPoE:</b> <code>{total_ppp}</code> total (<code>{online_ppp}</code> online)",
         f"• <b>Duration:</b> <code>{float(duration_s):.2f}s</code>",
     ]
+    onu_names_updated = _get(report, "onu_names_updated", default=0)
+    if onu_names_updated:
+        lines.append(
+            f"• <b>Office ONU Names Auto-Corrected:</b> <code>{onu_names_updated}</code>"
+        )
 
     if olt_results:
         lines.append("• <b>OLT Results:</b>")

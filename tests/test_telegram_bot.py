@@ -1004,7 +1004,15 @@ async def test_admin_menu_command_and_callbacks(
     assert "Admin Quick Panel" in replies[0][0]
     kb = replies[0][1]["reply_markup"].inline_keyboard
     callbacks = [btn.callback_data for row in kb for btn in row]
-    assert set(callbacks) == {"menu:sync", "menu:status", "menu:olts", "menu:mikrotiks", "menu:groups"}
+    assert set(callbacks) == {
+        "menu:sync",
+        "menu:status",
+        "menu:olts",
+        "menu:mikrotiks",
+        "menu:groups",
+        "menu:delays",
+        "menu:help",
+    }
 
     # Non-admin blocked on menu callback
     cb_unauth, q_unauth = _make_callback_update(GROUP_A_CHAT_ID, "menu:status")
@@ -1095,3 +1103,108 @@ async def test_group_response_delay_and_admin_instant(
     assert len(replies_adm) == 1
     assert "ONU Signal Level (dBm) Update" in replies_adm[0][0]
     assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_zero_latency_for_ant_bogura_and_office_and_toggles(
+    db_env: tuple[object, LookupService],
+) -> None:
+    session_scope, lookup_service = db_env
+    sync_service = AsyncMock(spec=SyncService)
+    slept: list[float] = []
+
+    async def _fake_sleep(seconds: float) -> None:
+        slept.append(seconds)
+
+    handlers = TelegramBotHandlers(
+        admin_chat_id=ADMIN_CHAT_ID,
+        sync_service=sync_service,
+        lookup_service=lookup_service,
+        session_factory=session_scope,
+        group_delay_enabled=True,
+        sleep_fn=_fake_sleep,
+    )
+
+    # 1. Group with "ANT Bogura" title auto-defaults to zero-latency (instant)
+    bogura_chat = -100999888777
+    upd_allow, _ = _make_update(ADMIN_CHAT_ID, f"/allow_group {bogura_chat} 101 ANT Bogura Support")
+    await handlers.handle_allow_group(
+        upd_allow,
+        _make_context([str(bogura_chat), "101", "ANT", "Bogura", "Support"]),
+    )
+
+    upd_bg, replies_bg = _make_update(bogura_chat, "/power SHAFIQUL-KD")
+    await handlers.handle_lookup_command(upd_bg, _make_context(["SHAFIQUL-KD"]))
+    assert len(replies_bg) == 1
+    assert "ONU Signal Level (dBm) Update" in replies_bg[0][0]
+    assert slept == []
+
+    # 2. Normal group can be switched to Instant (0s) via /set_group_delay <chat_id> off
+    upd_off, replies_off = _make_update(ADMIN_CHAT_ID, f"/set_group_delay {GROUP_A_CHAT_ID} off")
+    await handlers.handle_set_group_delay(upd_off, _make_context([str(GROUP_A_CHAT_ID), "off"]))
+    assert "Instant" in replies_off[0][0]
+
+    slept.clear()
+    upd_grp, replies_grp = _make_update(GROUP_A_CHAT_ID, "/power SHAFIQUL-KD")
+    await handlers.handle_lookup_command(upd_grp, _make_context(["SHAFIQUL-KD"]))
+    assert len(replies_grp) == 1
+    assert slept == []
+
+    # 3. Re-enable group humanizer with custom 30s base, then disable at OLT level -> instant!
+    upd_on, _ = _make_update(ADMIN_CHAT_ID, f"/set_group_delay {GROUP_A_CHAT_ID} 30 90")
+    await handlers.handle_set_group_delay(
+        upd_on, _make_context([str(GROUP_A_CHAT_ID), "30", "90"])
+    )
+    upd_olt_off, replies_olt_off = _make_update(ADMIN_CHAT_ID, "/set_olt_delay vsol-epon-01 off")
+    await handlers.handle_set_olt_delay(upd_olt_off, _make_context(["vsol-epon-01", "off"]))
+    assert "Instant" in replies_olt_off[0][0]
+
+    slept.clear()
+    upd_grp2, replies_grp2 = _make_update(GROUP_A_CHAT_ID, "/power SHAFIQUL-KD")
+    await handlers.handle_lookup_command(upd_grp2, _make_context(["SHAFIQUL-KD"]))
+    assert len(replies_grp2) == 1
+    assert slept == []
+
+
+@pytest.mark.asyncio
+async def test_admin_edit_olt_group_mikrotik_and_delays(
+    db_env: tuple[object, LookupService],
+) -> None:
+    session_scope, lookup_service = db_env
+    sync_service = AsyncMock(spec=SyncService)
+    handlers = TelegramBotHandlers(
+        admin_chat_id=ADMIN_CHAT_ID,
+        sync_service=sync_service,
+        lookup_service=lookup_service,
+        session_factory=session_scope,
+    )
+
+    # /edit_olt
+    upd1, rep1 = _make_update(ADMIN_CHAT_ID, "/edit_olt vsol-epon-01 name Office-OLT-1")
+    await handlers.handle_edit_olt(upd1, _make_context(["vsol-epon-01", "name", "Office-OLT-1"]))
+    assert "OLT Updated" in rep1[0][0]
+
+    # /edit_group
+    upd2, rep2 = _make_update(ADMIN_CHAT_ID, f"/edit_group {GROUP_A_CHAT_ID} title Office Group")
+    await handlers.handle_edit_group(
+        upd2, _make_context([str(GROUP_A_CHAT_ID), "title", "Office", "Group"])
+    )
+    assert "Group Updated" in rep2[0][0]
+
+    # /add_mikrotik then /edit_mikrotik password (must mask password!)
+    upd3, _ = _make_update(ADMIN_CHAT_ID, "/add_mikrotik mt1 10.0.0.1 8728 admin oldpass")
+    await handlers.handle_add_mikrotik(
+        upd3, _make_context(["mt1", "10.0.0.1", "8728", "admin", "oldpass"])
+    )
+    upd4, rep4 = _make_update(ADMIN_CHAT_ID, "/edit_mikrotik mt1 password NewSecretPass!")
+    await handlers.handle_edit_mikrotik(upd4, _make_context(["mt1", "password", "NewSecretPass!"]))
+    assert "MikroTik Updated" in rep4[0][0]
+    assert "NewSecretPass!" not in rep4[0][0]
+    assert "********" in rep4[0][0]
+
+    # /delays shows both OLT and Group modes
+    upd5, rep5 = _make_update(ADMIN_CHAT_ID, "/delays")
+    await handlers.handle_delays(upd5, _make_context([]))
+    assert "Latency &amp; Humanizer Settings" in rep5[0][0]
+    assert "Office-OLT-1" in rep5[0][0]
+    assert "Office Group" in rep5[0][0]

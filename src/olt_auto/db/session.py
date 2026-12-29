@@ -5,7 +5,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator, Generator
 from contextlib import asynccontextmanager, contextmanager
 
-from sqlalchemy import Engine, create_engine, event
+from sqlalchemy import Connection, Engine, create_engine, event, text
 from sqlalchemy.ext.asyncio import (
     AsyncEngine,
     AsyncSession,
@@ -141,13 +141,41 @@ async def async_session_scope() -> AsyncGenerator[AsyncSession, None]:
             raise
 
 
+def _apply_sqlite_column_migrations(conn: Connection) -> None:
+    """Safely add newly introduced columns on existing SQLite databases."""
+    if conn.dialect.name != "sqlite":
+        return
+
+    migrations: dict[str, list[tuple[str, str]]] = {
+        "olts": [
+            ("humanizer_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+        ],
+        "telegram_groups": [
+            ("humanizer_enabled", "BOOLEAN NOT NULL DEFAULT 1"),
+            ("delay_base_seconds", "INTEGER"),
+            ("delay_max_seconds", "INTEGER"),
+        ],
+    }
+
+    for table, columns in migrations.items():
+        rows = conn.execute(text(f"PRAGMA table_info({table})")).fetchall()
+        existing = {row[1] for row in rows}
+        for col_name, col_ddl in columns:
+            if col_name not in existing:
+                conn.execute(text(f"ALTER TABLE {table} ADD COLUMN {col_name} {col_ddl}"))
+
+
 def init_db_sync(engine: Engine | None = None) -> None:
-    """Create all tables synchronously."""
-    Base.metadata.create_all(bind=engine or sync_engine)
+    """Create all tables synchronously and apply safe SQLite column migrations."""
+    target = engine or sync_engine
+    Base.metadata.create_all(bind=target)
+    with target.begin() as conn:
+        _apply_sqlite_column_migrations(conn)
 
 
 async def init_db_async(engine: AsyncEngine | None = None) -> None:
-    """Create all tables asynchronously."""
+    """Create all tables asynchronously and apply safe SQLite column migrations."""
     target = engine or get_async_engine()
     async with target.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
+        await conn.run_sync(_apply_sqlite_column_migrations)

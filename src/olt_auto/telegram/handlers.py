@@ -21,21 +21,28 @@ from olt_auto.config import settings
 from olt_auto.db.models import OLT, Onu, PppUser, TelegramGroup
 from olt_auto.db.repository import (
     get_group_allowed_vlans,
+    get_telegram_group,
+    is_zero_latency_label,
     list_mikrotik_routers,
     list_olts,
     list_telegram_groups,
     remove_mikrotik_router,
     remove_olt,
     remove_telegram_group,
+    update_mikrotik_router,
+    update_olt,
+    update_telegram_group,
     upsert_mikrotik_router,
     upsert_olt,
     upsert_telegram_group_vlans,
 )
 from olt_auto.db.session import async_session_scope
+from olt_auto.drivers.registry import list_supported_brands, normalize_brand_key
 from olt_auto.services.lookup_service import DbUserLookupResult, LookupService
 from olt_auto.services.sync_service import SyncService
 from olt_auto.telegram.formatter import (
     format_groups_list,
+    format_latency_settings,
     format_lookup_results,
     format_mikrotiks_list,
     format_olt_probe_preview,
@@ -45,6 +52,7 @@ from olt_auto.telegram.formatter import (
     split_telegram_message,
 )
 from olt_auto.telegram.parser import (
+    _BRAND_ALIASES,
     parse_add_mikrotik_args,
     parse_add_olt_args,
     parse_allow_group_args,
@@ -187,17 +195,23 @@ class TelegramBotHandlers:
                 "🤖 <b>OLT Auto Bot — Admin Panel</b>\n\n"
                 "<b>Group &amp; VLAN Commands:</b>\n"
                 "• <code>/allow_group &lt;chat_id&gt; &lt;vlan1,vlan2,...&gt; [title]</code>\n"
+                "• <code>/edit_group &lt;chat_id&gt; &lt;title|vlans|delay|active&gt; &lt;value&gt;</code>\n"
+                "• <code>/set_group_delay &lt;chat_id&gt; &lt;on|off|0|base_sec&gt; [max_sec]</code>\n"
                 "• <code>/remove_group &lt;chat_id&gt;</code>\n"
-                "• <code>/groups</code> — List authorized groups &amp; VLANs\n\n"
+                "• <code>/groups</code> — List authorized groups, VLANs &amp; latency mode\n\n"
                 "<b>OLT &amp; MikroTik Management:</b>\n"
                 "• <code>/add_olt &lt;name&gt; &lt;brand&gt; &lt;host&gt; [snmp_port] [community]</code>\n"
+                "• <code>/edit_olt &lt;name_or_id&gt; &lt;name|host|port|community|brand|delay|active&gt; &lt;value&gt;</code>\n"
+                "• <code>/set_olt_delay &lt;name_or_id&gt; &lt;on|off&gt;</code>\n"
                 "• <code>/remove_olt &lt;name_or_id&gt;</code>\n"
                 "• <code>/olts</code> — List configured OLTs\n"
                 "• <code>/add_mikrotik &lt;name&gt; &lt;host&gt; &lt;port&gt; &lt;user&gt; &lt;pass&gt; [ssl]</code>\n"
+                "• <code>/edit_mikrotik &lt;name_or_id&gt; &lt;name|host|port|username|password|ssl|active&gt; &lt;value&gt;</code>\n"
                 "• <code>/remove_mikrotik &lt;name_or_id&gt;</code>\n"
                 "• <code>/mikrotiks</code> — List registered MikroTik routers\n\n"
                 "<b>Sync &amp; System:</b>\n"
-                "• <code>/menu</code> — Admin quick-action buttons\n"
+                "• <code>/menu</code> — Admin quick-action panel\n"
+                "• <code>/delays</code> — View all OLT/Group latency settings\n"
                 "• <code>/sync</code> — Trigger full MikroTik + OLT sync\n"
                 "• <code>/status</code> — System &amp; DB summary\n\n"
                 "<b>Optical Power Lookup (all VLANs):</b>\n"
@@ -653,6 +667,406 @@ class TelegramBotHandlers:
 
         await self._reply_html(update, format_mikrotiks_list(routers))
 
+    async def handle_delays(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/delays` shows latency/humanizer settings for all OLTs and groups."""
+        del context
+        if not await self._require_admin(update):
+            return
+
+        async with self._session_factory() as session:
+            olts = await list_olts(session)
+            groups = await list_telegram_groups(session)
+
+        await self._reply_html(update, format_latency_settings(olts, groups))
+
+    async def handle_set_olt_delay(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/set_olt_delay <name_or_id> <on|off>`."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) != 2:
+            await self._reply_html(
+                update,
+                "⚠️ Usage: <code>/set_olt_delay &lt;name_or_id&gt; &lt;on|off&gt;</code>",
+            )
+            return
+
+        target, raw_mode = args[0].strip(), args[1].strip().lower()
+        if raw_mode in {"on", "true", "1", "yes", "humanizer"}:
+            enabled = True
+        elif raw_mode in {"off", "false", "0", "no", "instant"}:
+            enabled = False
+        else:
+            await self._reply_html(update, "⚠️ Mode must be <code>on</code> or <code>off</code>.")
+            return
+
+        async with self._session_factory() as session:
+            olt = await update_olt(session, target, humanizer_enabled=enabled)
+
+        if olt is None:
+            await self._reply_html(update, f"❓ OLT <code>{escape(target)}</code> not found.")
+            return
+
+        badge = "⏱ Humanizer ON" if enabled else "⚡ Instant (0s latency)"
+        await self._reply_html(
+            update,
+            f"✅ Updated OLT <b>{escape(olt.name)}</b> → <code>{badge}</code>",
+        )
+
+    async def handle_set_group_delay(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/set_group_delay <chat_id> <on|off|0|base_sec> [max_sec]`."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) < 2 or len(args) > 3:
+            await self._reply_html(
+                update,
+                "⚠️ Usage: <code>/set_group_delay &lt;chat_id&gt; &lt;on|off|0|base_sec&gt; [max_sec]</code>",
+            )
+            return
+
+        try:
+            chat_id = int(args[0].strip())
+        except ValueError:
+            await self._reply_html(update, f"⚠️ Invalid chat_id: <code>{escape(args[0])}</code>")
+            return
+
+        raw_val = args[1].strip().lower()
+        humanizer_enabled: bool
+        delay_base: int | None = None
+        delay_max: int | None = None
+        clear_custom = False
+
+        if raw_val in {"off", "0", "false", "no", "instant"}:
+            humanizer_enabled = False
+            clear_custom = True
+        elif raw_val in {"on", "true", "yes", "default", "humanizer"}:
+            humanizer_enabled = True
+            clear_custom = True
+        else:
+            try:
+                delay_base = int(raw_val)
+                if delay_base < 1 or delay_base > 1800:
+                    raise ValueError
+            except ValueError:
+                await self._reply_html(
+                    update,
+                    "⚠️ Value must be <code>on</code>, <code>off</code>, <code>0</code>, or seconds (1-1800).",
+                )
+                return
+            humanizer_enabled = True
+            if len(args) == 3:
+                try:
+                    delay_max = int(args[2].strip())
+                    if delay_max < delay_base or delay_max > 3600:
+                        raise ValueError
+                except ValueError:
+                    await self._reply_html(
+                        update,
+                        "⚠️ max_sec must be an integer >= base_sec (up to 3600).",
+                    )
+                    return
+
+        async with self._session_factory() as session:
+            group = await update_telegram_group(
+                session,
+                chat_id,
+                humanizer_enabled=humanizer_enabled,
+                delay_base_seconds=delay_base,
+                delay_max_seconds=delay_max,
+                clear_custom_delays=clear_custom,
+            )
+
+        if group is None:
+            await self._reply_html(
+                update,
+                f"❓ Group <code>{chat_id}</code> not found. Authorize it first with <code>/allow_group</code>.",
+            )
+            return
+
+        if not humanizer_enabled:
+            mode_str = "⚡ Instant (0s latency)"
+        elif delay_base is not None:
+            mode_str = f"⏱ Custom ({delay_base}s" + (
+                f" / max {delay_max}s)" if delay_max is not None else ")"
+            )
+        else:
+            mode_str = "⏱ Humanizer (default)"
+        await self._reply_html(
+            update,
+            f"✅ Updated Group <b>{escape(group.title or str(chat_id))}</b> "
+            f"(<code>{chat_id}</code>) → <code>{mode_str}</code>",
+        )
+
+    async def handle_edit_olt(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/edit_olt <name_or_id> <name|host|port|community|brand|delay|active> <value>`."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) < 3:
+            await self._reply_html(
+                update,
+                "⚠️ Usage: <code>/edit_olt &lt;name_or_id&gt; &lt;name|host|port|community|brand|delay|active&gt; &lt;value&gt;</code>",
+            )
+            return
+
+        target = args[0].strip()
+        field = args[1].strip().lower()
+        value = " ".join(args[2:]).strip()
+        kwargs: dict[str, Any] = {}
+
+        if field == "name":
+            kwargs["name"] = value
+        elif field == "host":
+            kwargs["host"] = value
+        elif field in {"port", "snmp_port"}:
+            try:
+                port = int(value)
+                if not (1 <= port <= 65535):
+                    raise ValueError
+            except ValueError:
+                await self._reply_html(update, "⚠️ Port must be 1-65535.")
+                return
+            kwargs["snmp_port"] = port
+        elif field in {"community", "snmp_community"}:
+            kwargs["snmp_community"] = value
+        elif field == "brand":
+            norm = normalize_brand_key(value)
+            brand_key = _BRAND_ALIASES.get(norm, norm)
+            valid = list_supported_brands()
+            if brand_key not in valid:
+                await self._reply_html(
+                    update,
+                    f"⚠️ Unsupported brand <code>{escape(value)}</code>. Supported: <code>{escape(', '.join(valid))}</code>",
+                )
+                return
+            kwargs["brand"] = brand_key
+        elif field in {"delay", "humanizer"}:
+            low = value.lower()
+            if low in {"on", "true", "1", "yes"}:
+                kwargs["humanizer_enabled"] = True
+            elif low in {"off", "false", "0", "no", "instant"}:
+                kwargs["humanizer_enabled"] = False
+            else:
+                await self._reply_html(update, "⚠️ Delay value must be <code>on</code> or <code>off</code>.")
+                return
+        elif field in {"active", "is_active"}:
+            low = value.lower()
+            if low in {"on", "true", "1", "yes"}:
+                kwargs["is_active"] = True
+            elif low in {"off", "false", "0", "no"}:
+                kwargs["is_active"] = False
+            else:
+                await self._reply_html(update, "⚠️ Active value must be <code>on</code> or <code>off</code>.")
+                return
+        else:
+            await self._reply_html(
+                update,
+                "⚠️ Editable fields: <code>name</code>, <code>host</code>, <code>port</code>, "
+                "<code>community</code>, <code>brand</code>, <code>delay</code>, <code>active</code>.",
+            )
+            return
+
+        async with self._session_factory() as session:
+            olt = await update_olt(session, target, **kwargs)
+
+        if olt is None:
+            await self._reply_html(update, f"❓ OLT <code>{escape(target)}</code> not found.")
+            return
+
+        await self._reply_html(
+            update,
+            f"✅ <b>OLT Updated:</b> #{olt.id} <b>{escape(olt.name)}</b> "
+            f"(<code>{escape(field)}</code> → <code>{escape(value)}</code>)",
+        )
+
+    async def handle_edit_group(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/edit_group <chat_id> <title|vlans|delay|active> <value>`."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) < 3:
+            await self._reply_html(
+                update,
+                "⚠️ Usage: <code>/edit_group &lt;chat_id&gt; &lt;title|vlans|delay|active&gt; &lt;value&gt;</code>",
+            )
+            return
+
+        try:
+            chat_id = int(args[0].strip())
+        except ValueError:
+            await self._reply_html(update, f"⚠️ Invalid chat_id: <code>{escape(args[0])}</code>")
+            return
+
+        field = args[1].strip().lower()
+        value = " ".join(args[2:]).strip()
+        kwargs: dict[str, Any] = {}
+
+        if field == "title":
+            kwargs["title"] = value
+        elif field == "vlans":
+            try:
+                vids = [int(v.strip()) for v in value.split(",") if v.strip()]
+                if not vids or any(not (1 <= v <= 4094) for v in vids):
+                    raise ValueError
+            except ValueError:
+                await self._reply_html(update, "⚠️ VLANs must be comma-separated integers 1-4094.")
+                return
+            kwargs["vlan_ids"] = vids
+        elif field in {"delay", "humanizer"}:
+            low = value.lower()
+            if low in {"off", "0", "false", "no", "instant"}:
+                kwargs["humanizer_enabled"] = False
+                kwargs["clear_custom_delays"] = True
+            elif low in {"on", "true", "yes", "default"}:
+                kwargs["humanizer_enabled"] = True
+                kwargs["clear_custom_delays"] = True
+            else:
+                try:
+                    sec = int(low)
+                    if not (1 <= sec <= 1800):
+                        raise ValueError
+                except ValueError:
+                    await self._reply_html(
+                        update,
+                        "⚠️ Delay must be <code>on</code>, <code>off</code>, <code>0</code>, or seconds (1-1800).",
+                    )
+                    return
+                kwargs["humanizer_enabled"] = True
+                kwargs["delay_base_seconds"] = sec
+        elif field in {"active", "is_active"}:
+            low = value.lower()
+            if low in {"on", "true", "1", "yes"}:
+                kwargs["is_active"] = True
+            elif low in {"off", "false", "0", "no"}:
+                kwargs["is_active"] = False
+            else:
+                await self._reply_html(update, "⚠️ Active must be <code>on</code> or <code>off</code>.")
+                return
+        else:
+            await self._reply_html(
+                update,
+                "⚠️ Editable fields: <code>title</code>, <code>vlans</code>, <code>delay</code>, <code>active</code>.",
+            )
+            return
+
+        async with self._session_factory() as session:
+            group = await update_telegram_group(session, chat_id, **kwargs)
+
+        if group is None:
+            await self._reply_html(update, f"❓ Group <code>{chat_id}</code> not found.")
+            return
+
+        await self._reply_html(
+            update,
+            f"✅ <b>Group Updated:</b> <b>{escape(group.title or str(chat_id))}</b> "
+            f"(<code>{escape(field)}</code> → <code>{escape(value)}</code>)",
+        )
+
+    async def handle_edit_mikrotik(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/edit_mikrotik <name_or_id> <name|host|port|username|password|ssl|active> <value>`."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) < 3:
+            await self._reply_html(
+                update,
+                "⚠️ Usage: <code>/edit_mikrotik &lt;name_or_id&gt; &lt;name|host|port|username|password|ssl|active&gt; &lt;value&gt;</code>",
+            )
+            return
+
+        target = args[0].strip()
+        field = args[1].strip().lower()
+        value = " ".join(args[2:]).strip()
+        kwargs: dict[str, Any] = {}
+        display_val = value
+
+        if field == "name":
+            kwargs["name"] = value
+        elif field == "host":
+            kwargs["host"] = value
+        elif field == "port":
+            try:
+                port = int(value)
+                if not (1 <= port <= 65535):
+                    raise ValueError
+            except ValueError:
+                await self._reply_html(update, "⚠️ Port must be 1-65535.")
+                return
+            kwargs["port"] = port
+        elif field == "username":
+            kwargs["username"] = value
+        elif field == "password":
+            kwargs["password"] = value
+            display_val = "********"
+        elif field == "ssl":
+            low = value.lower()
+            if low in {"on", "true", "1", "yes", "ssl"}:
+                kwargs["use_ssl"] = True
+            elif low in {"off", "false", "0", "no"}:
+                kwargs["use_ssl"] = False
+            else:
+                await self._reply_html(update, "⚠️ SSL must be <code>on</code> or <code>off</code>.")
+                return
+        elif field in {"active", "is_active"}:
+            low = value.lower()
+            if low in {"on", "true", "1", "yes"}:
+                kwargs["is_active"] = True
+            elif low in {"off", "false", "0", "no"}:
+                kwargs["is_active"] = False
+            else:
+                await self._reply_html(update, "⚠️ Active must be <code>on</code> or <code>off</code>.")
+                return
+        else:
+            await self._reply_html(
+                update,
+                "⚠️ Editable fields: <code>name</code>, <code>host</code>, <code>port</code>, "
+                "<code>username</code>, <code>password</code>, <code>ssl</code>, <code>active</code>.",
+            )
+            return
+
+        async with self._session_factory() as session:
+            router = await update_mikrotik_router(session, target, **kwargs)
+
+        if router is None:
+            await self._reply_html(update, f"❓ MikroTik router <code>{escape(target)}</code> not found.")
+            return
+
+        await self._reply_html(
+            update,
+            f"✅ <b>MikroTik Updated:</b> #{router.id} <b>{escape(router.name)}</b> "
+            f"(<code>{escape(field)}</code> → <code>{escape(display_val)}</code>)",
+        )
+
     async def handle_menu(
         self,
         update: Update,
@@ -675,6 +1089,10 @@ class TelegramBotHandlers:
                 ],
                 [
                     InlineKeyboardButton("👥 Groups", callback_data="menu:groups"),
+                    InlineKeyboardButton("⚙️ Latency Settings", callback_data="menu:delays"),
+                ],
+                [
+                    InlineKeyboardButton("❓ Admin Commands Help", callback_data="menu:help"),
                 ],
             ]
         )
@@ -708,27 +1126,45 @@ class TelegramBotHandlers:
             "olts": self.handle_olts,
             "mikrotiks": self.handle_mikrotiks,
             "groups": self.handle_groups,
+            "delays": self.handle_delays,
             "status": self.handle_status,
+            "help": self.handle_start_or_help,
         }
         handler = dispatch.get(action)
         if handler is not None:
             await handler(update, context)
 
-    async def _resolve_chat_access(self, update: Update) -> tuple[bool, set[int] | None, bool]:
-        """Return `(is_authorized, allowed_vlans, is_admin)` for the incoming chat."""
+    async def _resolve_chat_access(
+        self, update: Update
+    ) -> tuple[bool, set[int] | None, bool, TelegramGroup | None]:
+        """Return `(is_authorized, allowed_vlans, is_admin, group)` for the incoming chat."""
         chat = update.effective_chat
         if chat is None:
-            return (False, None, False)
+            return (False, None, False, None)
 
         if self._is_admin_chat(update):
-            return (True, None, True)
+            return (True, None, True, None)
 
         async with self._session_factory() as session:
-            allowed_vlans = await get_group_allowed_vlans(session, chat.id)
+            group = await get_telegram_group(session, chat.id)
 
-        if allowed_vlans is None:
-            return (False, None, False)
-        return (True, allowed_vlans, False)
+        if group is None or not group.is_active:
+            return (False, None, False, None)
+        allowed_vlans = {entry.vlan_id for entry in group.allowed_vlans}
+        return (True, allowed_vlans, False, group)
+
+    @staticmethod
+    def _results_belong_to_instant_olt(results: list[DbUserLookupResult]) -> bool:
+        """Return True if any matched result belongs to a zero-latency OLT (e.g. ANT Bogura / Office)."""
+        for item in results:
+            if item.data is None or item.data.olt is None:
+                continue
+            olt = item.data.olt
+            if not getattr(olt, "humanizer_enabled", True):
+                return True
+            if is_zero_latency_label(getattr(olt, "name", None)):
+                return True
+        return False
 
     async def _execute_lookup(
         self,
@@ -740,30 +1176,46 @@ class TelegramBotHandlers:
         truncated: bool,
         total_requested: int,
         max_users: int,
+        group: TelegramGroup | None = None,
     ) -> None:
         """Run live active check, auto-sync once if any online user misses cache, and reply."""
-        delay_enabled = (
+        global_delay_enabled = (
             self._group_delay_enabled
             if self._group_delay_enabled is not None
             else settings.group_response_delay_enabled
         )
-        apply_delay = (not is_admin) and delay_enabled
+        group_instant = (
+            group is not None
+            and (
+                not getattr(group, "humanizer_enabled", True)
+                or is_zero_latency_label(getattr(group, "title", None))
+            )
+        )
         started = time.monotonic()
-        target_delay = 0.0
-
-        if apply_delay:
-            target_delay, eta = compute_group_delay_seconds(len(usernames))
-            ack_text = random.choice(_GROUP_ACK_TEMPLATES).format(eta=eta)
-            try:
-                await self._reply_html(update, ack_text)
-            except (TelegramError, OSError) as exc:
-                logger.warning("Failed to send group lookup acknowledgment: %s", exc)
 
         results = await self._lookup_service.lookup_bulk_with_active_check(
             usernames,
             allowed_vlans=allowed_vlans,
             is_admin=is_admin,
         )
+
+        olt_instant = self._results_belong_to_instant_olt(results)
+        apply_delay = (not is_admin) and global_delay_enabled and (not group_instant) and (not olt_instant)
+        target_delay = 0.0
+
+        if apply_delay:
+            custom_base = getattr(group, "delay_base_seconds", None) if group is not None else None
+            custom_max = getattr(group, "delay_max_seconds", None) if group is not None else None
+            target_delay, eta = compute_group_delay_seconds(
+                len(usernames),
+                base_seconds=custom_base,
+                max_seconds=custom_max,
+            )
+            ack_text = random.choice(_GROUP_ACK_TEMPLATES).format(eta=eta)
+            try:
+                await self._reply_html(update, ack_text)
+            except (TelegramError, OSError) as exc:
+                logger.warning("Failed to send group lookup acknowledgment: %s", exc)
 
         if any(item.status == "needs_sync" for item in results):
             if not apply_delay:
@@ -796,6 +1248,8 @@ class TelegramBotHandlers:
                 else item
                 for item in results
             ]
+            if apply_delay and self._results_belong_to_instant_olt(results):
+                apply_delay = False
 
         if apply_delay:
             elapsed = time.monotonic() - started
@@ -822,7 +1276,7 @@ class TelegramBotHandlers:
         if message is None or not message.text:
             return
 
-        is_authorized, allowed_vlans, is_admin = await self._resolve_chat_access(update)
+        is_authorized, allowed_vlans, is_admin, group = await self._resolve_chat_access(update)
         if not is_authorized:
             await self._reply_html(
                 update,
@@ -848,6 +1302,7 @@ class TelegramBotHandlers:
             truncated=parsed.truncated,
             total_requested=parsed.total_requested,
             max_users=max_users,
+            group=group,
         )
 
     async def handle_natural_text(
@@ -866,7 +1321,7 @@ class TelegramBotHandlers:
         if not parsed.is_query or not parsed.usernames:
             return
 
-        is_authorized, allowed_vlans, is_admin = await self._resolve_chat_access(update)
+        is_authorized, allowed_vlans, is_admin, group = await self._resolve_chat_access(update)
         if not is_authorized:
             # Silently ignore natural chat messages in unauthorized groups
             return
@@ -879,4 +1334,5 @@ class TelegramBotHandlers:
             truncated=parsed.truncated,
             total_requested=parsed.total_requested,
             max_users=max_users,
+            group=group,
         )

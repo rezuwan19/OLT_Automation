@@ -568,11 +568,24 @@ async def lookup_user_optical_from_db(
     )
 
 
+_ZERO_LATENCY_KEYWORDS: tuple[str, ...] = ("ant bogura", "office")
+
+
+def is_zero_latency_label(label: str | None) -> bool:
+    """Return True if an OLT name or Telegram group title qualifies for auto zero-latency."""
+    if not label:
+        return False
+    normalized = re.sub(r"[\s_\-]+", " ", label.strip().lower())
+    return any(keyword in normalized for keyword in _ZERO_LATENCY_KEYWORDS)
+
+
 async def upsert_telegram_group_vlans(
     session: AsyncSession,
     chat_id: int,
     vlan_ids: Sequence[int],
     title: str | None = None,
+    *,
+    humanizer_enabled: bool | None = None,
 ) -> TelegramGroup:
     """Authorize or update a Telegram group chat and replace its allowed VLAN list."""
     now = utcnow()
@@ -586,10 +599,16 @@ async def upsert_telegram_group_vlans(
     ).scalar_one_or_none()
 
     if group is None:
+        resolved_humanizer = (
+            humanizer_enabled
+            if humanizer_enabled is not None
+            else (not is_zero_latency_label(title))
+        )
         group = TelegramGroup(
             chat_id=chat_id,
             title=title,
             is_active=True,
+            humanizer_enabled=resolved_humanizer,
             created_at=now,
             updated_at=now,
         )
@@ -599,6 +618,10 @@ async def upsert_telegram_group_vlans(
         group.is_active = True
         if title is not None:
             group.title = title
+            if humanizer_enabled is None and is_zero_latency_label(title):
+                group.humanizer_enabled = False
+        if humanizer_enabled is not None:
+            group.humanizer_enabled = humanizer_enabled
         group.updated_at = now
         await session.execute(
             delete(GroupAllowedVlan).where(GroupAllowedVlan.group_id == group.id)
@@ -643,6 +666,60 @@ async def get_group_allowed_vlans(session: AsyncSession, chat_id: int) -> set[in
     return {entry.vlan_id for entry in group.allowed_vlans}
 
 
+async def get_telegram_group(session: AsyncSession, chat_id: int) -> TelegramGroup | None:
+    """Return a TelegramGroup (with allowed_vlans loaded) by chat_id, or None."""
+    return (
+        await session.execute(
+            select(TelegramGroup)
+            .options(selectinload(TelegramGroup.allowed_vlans))
+            .where(TelegramGroup.chat_id == chat_id)
+            .limit(1)
+        )
+    ).scalar_one_or_none()
+
+
+async def update_telegram_group(
+    session: AsyncSession,
+    chat_id: int,
+    *,
+    title: str | None = None,
+    vlan_ids: Sequence[int] | None = None,
+    humanizer_enabled: bool | None = None,
+    delay_base_seconds: int | None = None,
+    delay_max_seconds: int | None = None,
+    clear_custom_delays: bool = False,
+    is_active: bool | None = None,
+) -> TelegramGroup | None:
+    """Edit fields on an existing TelegramGroup. Returns None if not found."""
+    group = await get_telegram_group(session, chat_id)
+    if group is None:
+        return None
+    if title is not None:
+        group.title = title
+    if humanizer_enabled is not None:
+        group.humanizer_enabled = humanizer_enabled
+    if clear_custom_delays:
+        group.delay_base_seconds = None
+        group.delay_max_seconds = None
+    if delay_base_seconds is not None:
+        group.delay_base_seconds = delay_base_seconds
+    if delay_max_seconds is not None:
+        group.delay_max_seconds = delay_max_seconds
+    if is_active is not None:
+        group.is_active = is_active
+    if vlan_ids is not None:
+        await session.execute(
+            delete(GroupAllowedVlan).where(GroupAllowedVlan.group_id == group.id)
+        )
+        await session.flush()
+        for vid in sorted({int(v) for v in vlan_ids}):
+            session.add(GroupAllowedVlan(group_id=group.id, vlan_id=vid))
+    group.updated_at = utcnow()
+    await session.flush()
+    await session.refresh(group, attribute_names=["allowed_vlans"])
+    return group
+
+
 async def list_telegram_groups(session: AsyncSession) -> list[TelegramGroup]:
     """Return all Telegram groups with their allowed VLANs."""
     res = await session.execute(
@@ -683,6 +760,7 @@ async def upsert_olt(
     snmp_port: int = 161,
     snmp_community: str = "public",
     is_active: bool = True,
+    humanizer_enabled: bool | None = None,
 ) -> OLT:
     """Create or update an OLT keyed by name or (host, snmp_port)."""
     clean_name = name.strip()
@@ -703,6 +781,11 @@ async def upsert_olt(
         ).scalar_one_or_none()
 
     if olt is None:
+        resolved_humanizer = (
+            humanizer_enabled
+            if humanizer_enabled is not None
+            else (not is_zero_latency_label(clean_name))
+        )
         olt = OLT(
             name=clean_name,
             brand=clean_brand,
@@ -711,6 +794,7 @@ async def upsert_olt(
             snmp_port=snmp_port,
             snmp_community_ro=snmp_community,
             is_active=is_active,
+            humanizer_enabled=resolved_humanizer,
         )
         session.add(olt)
     else:
@@ -721,7 +805,47 @@ async def upsert_olt(
         olt.snmp_port = snmp_port
         olt.snmp_community_ro = snmp_community
         olt.is_active = is_active
+        if humanizer_enabled is not None:
+            olt.humanizer_enabled = humanizer_enabled
+        elif is_zero_latency_label(clean_name):
+            olt.humanizer_enabled = False
 
+    await session.flush()
+    return olt
+
+
+async def update_olt(
+    session: AsyncSession,
+    name_or_id: str | int,
+    *,
+    name: str | None = None,
+    brand: str | None = None,
+    host: str | None = None,
+    snmp_port: int | None = None,
+    snmp_community: str | None = None,
+    humanizer_enabled: bool | None = None,
+    is_active: bool | None = None,
+) -> OLT | None:
+    """Edit fields on an existing OLT by name or ID. Returns None if not found."""
+    olt = await _find_by_name_or_id(session, OLT, name_or_id)
+    if olt is None:
+        return None
+    if name is not None:
+        olt.name = name.strip()
+    if brand is not None:
+        clean_brand = brand.strip().lower()
+        olt.brand = clean_brand
+        olt.technology = "gpon" if "gpon" in clean_brand else "epon"
+    if host is not None:
+        olt.host = host.strip()
+    if snmp_port is not None:
+        olt.snmp_port = snmp_port
+    if snmp_community is not None:
+        olt.snmp_community_ro = snmp_community
+    if humanizer_enabled is not None:
+        olt.humanizer_enabled = humanizer_enabled
+    if is_active is not None:
+        olt.is_active = is_active
     await session.flush()
     return olt
 
@@ -784,6 +908,40 @@ async def upsert_mikrotik_router(
         router.use_ssl = use_ssl
         router.is_active = is_active
 
+    await session.flush()
+    return router
+
+
+async def update_mikrotik_router(
+    session: AsyncSession,
+    name_or_id: str | int,
+    *,
+    name: str | None = None,
+    host: str | None = None,
+    port: int | None = None,
+    username: str | None = None,
+    password: str | None = None,
+    use_ssl: bool | None = None,
+    is_active: bool | None = None,
+) -> MikrotikRouter | None:
+    """Edit fields on an existing MikrotikRouter by name or ID. Returns None if not found."""
+    router = await _find_by_name_or_id(session, MikrotikRouter, name_or_id)
+    if router is None:
+        return None
+    if name is not None:
+        router.name = name.strip()
+    if host is not None:
+        router.host = host.strip()
+    if port is not None:
+        router.api_port = port
+    if username is not None:
+        router.username = username.strip()
+    if password is not None:
+        router.password_enc = password
+    if use_ssl is not None:
+        router.use_ssl = use_ssl
+    if is_active is not None:
+        router.is_active = is_active
     await session.flush()
     return router
 

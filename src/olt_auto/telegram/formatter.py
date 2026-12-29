@@ -325,10 +325,21 @@ def format_groups_list(groups: Sequence[Any]) -> str:
             vlans_raw = sorted(vlans_raw)
 
         vlan_text = ", ".join(str(v) for v in vlans_raw) if vlans_raw else "None"
+        humanizer_on = bool(_get(grp, "humanizer_enabled", default=True))
+        delay_base = _get(grp, "delay_base_seconds")
+        delay_max = _get(grp, "delay_max_seconds")
+        if not humanizer_on:
+            latency_text = "⚡ Instant (0s)"
+        elif delay_base is not None:
+            max_part = f"/{delay_max}s" if delay_max is not None else ""
+            latency_text = f"⏱ Humanizer ({delay_base}s{max_part})"
+        else:
+            latency_text = "⏱ Humanizer (default)"
         icon = "🟢" if is_active else "⚫"
         lines.append(
             f"{icon} <b>{escape(str(title))}</b>\n"
-            f"   Chat ID: <code>{escape(str(chat_id))}</code> | VLANs: <code>{escape(vlan_text)}</code>"
+            f"   Chat ID: <code>{escape(str(chat_id))}</code> | VLANs: <code>{escape(vlan_text)}</code>\n"
+            f"   Mode: <code>{latency_text}</code>"
         )
     return "\n".join(lines)
 
@@ -347,15 +358,64 @@ def format_olts_list(olts: Sequence[Any]) -> str:
         host = escape(str(_get(olt, "host", default="?")))
         port = _get(olt, "snmp_port", default=161)
         is_active = _get(olt, "is_active", default=True)
+        humanizer_on = bool(_get(olt, "humanizer_enabled", default=True))
         circuit = escape(str(_get(olt, "circuit_state", default="closed")))
         last_sync = _fmt_timestamp(_get(olt, "last_sync_at"))
         icon = "🟢" if is_active else "⚫"
         id_prefix = f"#{olt_id} " if olt_id is not None else ""
+        mode_text = "⏱ Humanizer" if humanizer_on else "⚡ Instant (0s)"
         lines.append(
             f"{icon} {id_prefix}<b>{name}</b> ({brand}/{tech})\n"
-            f"   Host: <code>{host}:{port}</code> | Circuit: <code>{circuit}</code>\n"
-            f"   Last Sync: <code>{last_sync}</code>"
+            f"   Host: <code>{host}:{port}</code> | Mode: <code>{mode_text}</code>\n"
+            f"   Circuit: <code>{circuit}</code> | Last Sync: <code>{last_sync}</code>"
         )
+    return "\n".join(lines)
+
+
+def format_latency_settings(olts: Sequence[Any], groups: Sequence[Any]) -> str:
+    """Format per-OLT and per-Group humanizer / zero-latency settings for Admin."""
+    lines = [
+        "⚙️ <b>Latency &amp; Humanizer Settings</b>",
+        "<i>(OLTs/Groups containing 'ANT Bogura' or 'Office' default to Instant 0s)</i>",
+        "",
+        "<b>OLT Modes:</b>",
+    ]
+    if olts:
+        for olt in olts:
+            name = escape(str(_get(olt, "name", default="unknown")))
+            on = bool(_get(olt, "humanizer_enabled", default=True))
+            badge = "⏱ Humanizer" if on else "⚡ Instant (0s)"
+            lines.append(f"• <b>{name}</b>: <code>{badge}</code>")
+    else:
+        lines.append("• No OLTs registered.")
+
+    lines.append("")
+    lines.append("<b>Group Modes:</b>")
+    if groups:
+        for grp in groups:
+            chat_id = _get(grp, "chat_id", default="?")
+            title = escape(str(_get(grp, "title") or "Untitled"))
+            on = bool(_get(grp, "humanizer_enabled", default=True))
+            base = _get(grp, "delay_base_seconds")
+            max_s = _get(grp, "delay_max_seconds")
+            if not on:
+                badge = "⚡ Instant (0s)"
+            elif base is not None:
+                badge = f"⏱ Custom ({base}s" + (f"/{max_s}s)" if max_s is not None else ")")
+            else:
+                badge = "⏱ Humanizer (default)"
+            lines.append(f"• <b>{title}</b> (<code>{chat_id}</code>): <code>{badge}</code>")
+    else:
+        lines.append("• No groups registered.")
+
+    lines.extend(
+        [
+            "",
+            "<b>Quick Commands:</b>",
+            "• <code>/set_olt_delay &lt;name_or_id&gt; &lt;on|off&gt;</code>",
+            "• <code>/set_group_delay &lt;chat_id&gt; &lt;on|off|0|base_sec&gt; [max_sec]</code>",
+        ]
+    )
     return "\n".join(lines)
 
 

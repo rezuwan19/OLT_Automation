@@ -62,6 +62,7 @@ class OLT(Base):
     telnet_username: Mapped[str | None] = mapped_column(String(100), nullable=True)
     telnet_password_enc: Mapped[str | None] = mapped_column(String(512), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    humanizer_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
     last_sync_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     circuit_state: Mapped[str] = mapped_column(String(16), default="closed", nullable=False)
     created_at: Mapped[datetime] = mapped_column(
@@ -256,6 +257,9 @@ class TelegramGroup(Base):
     chat_id: Mapped[int] = mapped_column(BigInteger, unique=True, nullable=False, index=True)
     title: Mapped[str | None] = mapped_column(String(255), nullable=True)
     is_active: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    humanizer_enabled: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    delay_base_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
+    delay_max_seconds: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), default=utcnow, nullable=False
     )

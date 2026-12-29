@@ -35,17 +35,23 @@ GROUP_BOT_COMMANDS: tuple[BotCommand, ...] = (
 )
 
 ADMIN_BOT_COMMANDS: tuple[BotCommand, ...] = (
+    BotCommand("menu", "Open Admin quick-action panel"),
     BotCommand("power", "Check ONU optical power (all VLANs)"),
     BotCommand("laser", "Check ONU laser/optical power"),
     BotCommand("sync", "Run full A-to-Z MikroTik + OLT sync"),
-    BotCommand("menu", "Open Admin quick-action panel"),
+    BotCommand("delays", "View OLT & Group latency settings"),
+    BotCommand("set_olt_delay", "Toggle humanizer on/off for an OLT"),
+    BotCommand("set_group_delay", "Set group delay on/off/seconds"),
     BotCommand("add_olt", "Verify & add an OLT device"),
+    BotCommand("edit_olt", "Edit an existing OLT"),
     BotCommand("olts", "List configured OLTs"),
     BotCommand("remove_olt", "Remove an OLT device"),
     BotCommand("add_mikrotik", "Add a MikroTik router"),
+    BotCommand("edit_mikrotik", "Edit an existing MikroTik router"),
     BotCommand("mikrotiks", "List registered MikroTik routers"),
     BotCommand("remove_mikrotik", "Remove a MikroTik router"),
     BotCommand("allow_group", "Authorize a group for VLAN(s)"),
+    BotCommand("edit_group", "Edit group title, VLANs, or delay"),
     BotCommand("groups", "List authorized groups & VLANs"),
     BotCommand("remove_group", "Remove a group authorization"),
     BotCommand("status", "Show system & DB status"),
@@ -142,15 +148,21 @@ def build_telegram_app(
 
     # Admin-only control commands
     app.add_handler(CommandHandler("menu", handlers.handle_menu))
+    app.add_handler(CommandHandler("delays", handlers.handle_delays))
+    app.add_handler(CommandHandler("set_olt_delay", handlers.handle_set_olt_delay))
+    app.add_handler(CommandHandler("set_group_delay", handlers.handle_set_group_delay))
     app.add_handler(CommandHandler("allow_group", handlers.handle_allow_group))
+    app.add_handler(CommandHandler("edit_group", handlers.handle_edit_group))
     app.add_handler(CommandHandler("remove_group", handlers.handle_remove_group))
     app.add_handler(CommandHandler("groups", handlers.handle_groups))
     app.add_handler(CommandHandler("sync", handlers.handle_sync))
     app.add_handler(CommandHandler("status", handlers.handle_status))
     app.add_handler(CommandHandler("olts", handlers.handle_olts))
     app.add_handler(CommandHandler("add_olt", handlers.handle_add_olt))
+    app.add_handler(CommandHandler("edit_olt", handlers.handle_edit_olt))
     app.add_handler(CommandHandler("remove_olt", handlers.handle_remove_olt))
     app.add_handler(CommandHandler("add_mikrotik", handlers.handle_add_mikrotik))
+    app.add_handler(CommandHandler("edit_mikrotik", handlers.handle_edit_mikrotik))
     app.add_handler(CommandHandler("remove_mikrotik", handlers.handle_remove_mikrotik))
     app.add_handler(CommandHandler("mikrotiks", handlers.handle_mikrotiks))
     app.add_handler(

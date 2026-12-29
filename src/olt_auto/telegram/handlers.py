@@ -202,6 +202,7 @@ class TelegramBotHandlers:
                 "<b>OLT &amp; MikroTik Management:</b>\n"
                 "• <code>/add_olt &lt;name&gt; &lt;brand&gt; &lt;host&gt; [snmp_port] [community]</code>\n"
                 "• <code>/set_olt_web &lt;name_or_id&gt; &lt;web_port&gt; &lt;user&gt; &lt;pass&gt; [https|http]</code>\n"
+                "• <code>/sync_onu_names &lt;olt_name&gt;</code> — Write PPPoE names to HSGQ Office OLT\n"
                 "• <code>/edit_olt &lt;name_or_id&gt; &lt;name|host|port|community|brand|delay|active&gt; &lt;value&gt;</code>\n"
                 "• <code>/set_olt_delay &lt;name_or_id&gt; &lt;on|off&gt;</code>\n"
                 "• <code>/remove_olt &lt;name_or_id&gt;</code>\n"
@@ -876,6 +877,45 @@ class TelegramBotHandlers:
             f"• <b>Password:</b> <code>********</code>\n"
             "Run <code>/sync</code> to pull PON MAC bindings.",
         )
+
+    async def handle_sync_onu_names(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/sync_onu_names <olt_name_or_id>` writes PPPoE usernames to HSGQ Office OLTs."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) != 1:
+            await self._reply_html(
+                update,
+                "⚠️ Usage: <code>/sync_onu_names &lt;olt_name_or_id&gt;</code>",
+            )
+            return
+
+        target = args[0].strip()
+        await self._reply_html(
+            update,
+            f"⏳ Syncing MikroTik PPPoE usernames into ONU Name fields on <code>{escape(target)}</code>...",
+        )
+        res = await self._sync_service.sync_hsgq_onu_names(target)
+        if not res.get("ok") and "error" in res:
+            await self._reply_html(update, f"❌ {escape(str(res['error']))}")
+            return
+
+        lines = [
+            f"{'✅' if res['ok'] else '⚠️'} <b>HSGQ ONU Name Sync — {escape(str(res['olt_name']))}</b>",
+            f"• <b>Matched Users:</b> <code>{res['matched_total']}</code>",
+            f"• <b>Already Named:</b> <code>{res['already_synced']}</code>",
+            f"• <b>Updated on OLT:</b> <code>{res['updated']}/{res['attempted']}</code>",
+        ]
+        if res.get("errors"):
+            lines.append("• <b>Errors:</b>")
+            for err in res["errors"][:5]:
+                lines.append(f"  - <code>{escape(str(err))}</code>")
+        await self._reply_html(update, "\n".join(lines))
 
     async def handle_edit_olt(
         self,

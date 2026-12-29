@@ -510,6 +510,7 @@ class HSGQEPONDriver(BaseOLTDriver):
 
                 headers = {"X-Token": token}
                 rows: list[dict[str, Any]] = []
+                sw_vlan_by_mac: dict[str, int] = {}
                 if not self.web_mac_path:
                     # Live-verified HSGQ-XE04R flow: trigger /pon_mac?form=table then read /pon_mac_table?t=<ms>
                     try:
@@ -524,6 +525,38 @@ class HSGQEPONDriver(BaseOLTDriver):
                             data = payload.get("data") if isinstance(payload, dict) else payload
                             if isinstance(data, list) and data:
                                 rows = [r for r in data if isinstance(r, dict)]
+                    except (httpx.HTTPError, ValueError, OSError):
+                        pass
+
+                    # Enrich real customer VLANs from /sw_mac_table (pon_mac_table often reports untagged vlan_id=1)
+                    try:
+                        ts2 = int(time.time() * 1000)
+                        sw_resp = await client.get(
+                            f"{base_url}/sw_mac_table?t={ts2}",
+                            headers=headers,
+                        )
+                        if sw_resp.status_code == 200:
+                            sw_payload = sw_resp.json()
+                            sw_data = (
+                                sw_payload.get("data")
+                                if isinstance(sw_payload, dict)
+                                else sw_payload
+                            )
+                            if isinstance(sw_data, list):
+                                for sw_row in sw_data:
+                                    if not isinstance(sw_row, dict):
+                                        continue
+                                    sw_mac = format_mac(
+                                        sw_row.get("macaddr") or sw_row.get("mac")
+                                    )
+                                    sw_vid = sw_row.get("vlan_id") or sw_row.get("vlan")
+                                    if sw_mac and sw_vid is not None:
+                                        try:
+                                            vid_int = int(sw_vid)
+                                            if vid_int > 1:
+                                                sw_vlan_by_mac[sw_mac] = vid_int
+                                        except (TypeError, ValueError):
+                                            pass
                     except (httpx.HTTPError, ValueError, OSError):
                         pass
 
@@ -564,6 +597,8 @@ class HSGQEPONDriver(BaseOLTDriver):
                 vlan_id = int(raw_vlan) if raw_vlan is not None else None
             except (TypeError, ValueError):
                 vlan_id = None
+            if (vlan_id is None or vlan_id <= 1) and mac in sw_vlan_by_mac:
+                vlan_id = sw_vlan_by_mac[mac]
 
             dedup_key = (device_index, mac, vlan_id)
             if dedup_key in seen:
@@ -578,6 +613,98 @@ class HSGQEPONDriver(BaseOLTDriver):
                 )
             )
         return bindings
+
+    async def sync_onu_names(
+        self,
+        updates: list[tuple[int, int, str]],
+    ) -> tuple[int, list[str]]:
+        """Write PPPoE usernames into HSGQ ONU Name fields via Web JSON API.
+
+        Each tuple in `updates` is `(pon_id, onu_id, target_onu_name)`.
+        Requires an admin-level HSGQ Web API user (`web_username`, `web_password`).
+        Returns `(updated_count, errors)`.
+        """
+        if not updates:
+            return (0, [])
+        if not self.web_username or not self.web_password:
+            return (0, ["HSGQ Web API credentials are not configured on this OLT."])
+
+        scheme = "https" if self.web_use_https else "http"
+        port = self.web_port or (443 if self.web_use_https else 80)
+        base_url = f"{scheme}://{self.host}:{port}"
+
+        verify: bool | ssl.SSLContext = False
+        if self.web_use_https:
+            ctx = ssl.create_default_context()
+            ctx.check_hostname = False
+            ctx.verify_mode = ssl.CERT_NONE
+            ctx.options |= getattr(ssl, "OP_LEGACY_SERVER_CONNECT", 0x4)
+            verify = ctx
+
+        login_payload = {
+            "method": "set",
+            "param": {
+                "name": self.web_username,
+                "key": hashlib.md5(
+                    f"{self.web_username}:{self.web_password}".encode()
+                ).hexdigest(),
+                "value": base64.b64encode(self.web_password.encode()).decode("ascii"),
+                "captcha_v": "",
+                "captcha_f": "",
+            },
+        }
+
+        updated = 0
+        errors: list[str] = []
+        try:
+            async with httpx.AsyncClient(verify=verify, timeout=self.timeout + 10.0) as client:
+                login_resp = await client.post(
+                    f"{base_url}/userlogin?form=login",
+                    json=login_payload,
+                )
+                login_resp.raise_for_status()
+                token = login_resp.headers.get("X-Token") or login_resp.headers.get("x-token")
+                if not token:
+                    return (0, ["HSGQ Web API login failed (no X-Token returned)."])
+
+                headers = {"X-Token": token}
+                for pon_id, onu_id, target_name in updates:
+                    body = {
+                        "method": "set",
+                        "param": {
+                            "port_id": pon_id,
+                            "onu_id": onu_id,
+                            "flags": 8,
+                            "onu_name": target_name,
+                            "onu_desc": "",
+                        },
+                    }
+                    try:
+                        resp = await client.post(
+                            f"{base_url}/onumgmt?form=config",
+                            headers=headers,
+                            json=body,
+                        )
+                        payload = resp.json() if resp.status_code == 200 else {}
+                        code = payload.get("code") if isinstance(payload, dict) else None
+                        if code == 1:
+                            updated += 1
+                        else:
+                            msg = (
+                                payload.get("message")
+                                if isinstance(payload, dict)
+                                else f"HTTP {resp.status_code}"
+                            )
+                            errors.append(f"PON{pon_id}/ONU{onu_id} ({target_name}): {msg}")
+                            if code == 2:
+                                # Privilege error (e.g. common user) — stop early
+                                break
+                    except (httpx.HTTPError, ValueError, OSError) as exc:
+                        errors.append(f"PON{pon_id}/ONU{onu_id} ({target_name}): {exc}")
+        except (httpx.HTTPError, ValueError, OSError) as exc:
+            errors.append(f"HSGQ Web API connection failed: {exc}")
+
+        return (updated, errors)
 
     async def fetch_onu_optical_power(self, device_index: int) -> OnuRecord:
         """Fetch live optical DDM metrics for a single target ONU via SNMP GET (`.0.0`)."""

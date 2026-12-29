@@ -12,11 +12,12 @@ from typing import Any
 from sqlalchemy import select
 
 from olt_auto.config import settings
-from olt_auto.db.models import OLT, MikrotikRouter
+from olt_auto.db.models import OLT, MacBinding, MikrotikRouter, Onu, PppUser
 from olt_auto.db.repository import (
     ScrapeUpsertSummary,
     create_sync_log,
     finish_sync_log,
+    is_zero_latency_label,
     list_mikrotik_routers,
     upsert_full_scrape,
     upsert_ppp_users,
@@ -369,3 +370,90 @@ class SyncService:
             duration_s=duration_s,
             errors=errors,
         )
+
+    async def sync_hsgq_onu_names(
+        self,
+        olt_name_or_id: str | int,
+    ) -> dict[str, Any]:
+        """Push matched MikroTik PPPoE usernames to HSGQ ONU Name fields (ANT Bogura/Office only)."""
+        async with self._session_factory() as session:
+            if isinstance(olt_name_or_id, int) or str(olt_name_or_id).strip().isdigit():
+                olt = await session.get(OLT, int(olt_name_or_id))
+            else:
+                olt = (
+                    await session.execute(
+                        select(OLT).where(OLT.name == str(olt_name_or_id).strip()).limit(1)
+                    )
+                ).scalar_one_or_none()
+
+            if olt is None:
+                return {"ok": False, "error": f"OLT '{olt_name_or_id}' not found."}
+            if olt.brand.lower() != "hsgq_epon":
+                return {
+                    "ok": False,
+                    "error": f"OLT '{olt.name}' is '{olt.brand}'; ONU name sync is only supported for HSGQ EPON OLTs.",
+                }
+            if not is_zero_latency_label(olt.name):
+                return {
+                    "ok": False,
+                    "error": f"OLT '{olt.name}' is not an ANT Bogura / Office OLT; ONU name write is restricted to office OLTs.",
+                }
+
+            ppp_rows = (await session.execute(select(PppUser))).scalars().all()
+            mac_to_user: dict[str, str] = {}
+            for pu in ppp_rows:
+                if pu.mac_address:
+                    mac_to_user[pu.mac_address.lower()] = pu.username
+
+            onus = (await session.execute(select(Onu).where(Onu.olt_id == olt.id))).scalars().all()
+            onu_by_id = {o.id: o for o in onus}
+            bindings = (
+                await session.execute(select(MacBinding).where(MacBinding.olt_id == olt.id))
+            ).scalars().all()
+
+            onu_target_name: dict[int, str] = {}
+            for o in onus:
+                if o.onu_mac and o.onu_mac.lower() in mac_to_user:
+                    onu_target_name[o.id] = mac_to_user[o.onu_mac.lower()]
+            for b in bindings:
+                if b.onu_id is not None and b.learned_mac.lower() in mac_to_user:
+                    onu_target_name.setdefault(b.onu_id, mac_to_user[b.learned_mac.lower()])
+
+            updates: list[tuple[int, int, str]] = []
+            already_matched = 0
+            for oid, target_name in onu_target_name.items():
+                o = onu_by_id.get(oid)
+                if o is None:
+                    continue
+                if (o.name or "").strip() == target_name:
+                    already_matched += 1
+                    continue
+                updates.append((o.pon_index, o.onu_num, target_name))
+
+            driver = self.build_driver(olt)
+            olt_name = olt.name
+            olt_id = olt.id
+
+        if not hasattr(driver, "sync_onu_names"):
+            return {"ok": False, "error": f"Driver for '{olt_name}' does not support ONU name sync."}
+
+        updated, errors = await driver.sync_onu_names(updates)
+        if updated > 0:
+            async with self._session_factory() as session:
+                onus = (
+                    await session.execute(select(Onu).where(Onu.olt_id == olt_id))
+                ).scalars().all()
+                by_pon_onu = {(o.pon_index, o.onu_num): o for o in onus}
+                for pon_id, onu_id, target_name in updates[:updated]:
+                    if (pon_id, onu_id) in by_pon_onu:
+                        by_pon_onu[(pon_id, onu_id)].name = target_name
+
+        return {
+            "ok": len(errors) == 0,
+            "olt_name": olt_name,
+            "matched_total": len(onu_target_name),
+            "already_synced": already_matched,
+            "attempted": len(updates),
+            "updated": updated,
+            "errors": errors,
+        }

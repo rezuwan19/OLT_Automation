@@ -511,6 +511,7 @@ class HSGQEPONDriver(BaseOLTDriver):
                 headers = {"X-Token": token, "Connection": "close"}
                 rows: list[dict[str, Any]] = []
                 sw_vlan_by_mac: dict[str, int] = {}
+                sw_vlan_by_port: dict[int, int] = {}
                 if not self.web_mac_path:
                     # Live-verified HSGQ-XE04R flow: trigger /pon_mac?form=table then read /pon_mac_table?t=<ms>
                     try:
@@ -551,11 +552,17 @@ class HSGQEPONDriver(BaseOLTDriver):
                                         sw_row.get("macaddr") or sw_row.get("mac")
                                     )
                                     sw_vid = sw_row.get("vlan_id") or sw_row.get("vlan")
-                                    if sw_mac and sw_vid is not None:
+                                    sw_port = sw_row.get("port_id")
+                                    if sw_vid is not None:
                                         try:
                                             vid_int = int(sw_vid)
                                             if vid_int > 1:
-                                                sw_vlan_by_mac[sw_mac] = vid_int
+                                                if sw_mac:
+                                                    sw_vlan_by_mac[sw_mac] = vid_int
+                                                if sw_port is not None:
+                                                    p_int = int(sw_port)
+                                                    if p_int > 0 and p_int not in sw_vlan_by_port:
+                                                        sw_vlan_by_port[p_int] = vid_int
                                         except (TypeError, ValueError):
                                             pass
                     except (httpx.HTTPError, ValueError, OSError):
@@ -600,6 +607,8 @@ class HSGQEPONDriver(BaseOLTDriver):
                 vlan_id = None
             if (vlan_id is None or vlan_id <= 1) and mac in sw_vlan_by_mac:
                 vlan_id = sw_vlan_by_mac[mac]
+            elif (vlan_id is None or vlan_id <= 1) and pon in sw_vlan_by_port:
+                vlan_id = sw_vlan_by_port[pon]
 
             dedup_key = (device_index, mac, vlan_id)
             if dedup_key in seen:

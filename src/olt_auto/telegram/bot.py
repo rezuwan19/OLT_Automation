@@ -36,6 +36,7 @@ GROUP_BOT_COMMANDS: tuple[BotCommand, ...] = (
 
 ADMIN_BOT_COMMANDS: tuple[BotCommand, ...] = (
     BotCommand("menu", "Open Admin quick-action panel"),
+    BotCommand("report", "Export OLT or PON user list as PDF"),
     BotCommand("power", "Check ONU optical power (all VLANs)"),
     BotCommand("laser", "Check ONU laser/optical power"),
     BotCommand("sync", "Run full A-to-Z MikroTik + OLT sync"),
@@ -150,6 +151,7 @@ def build_telegram_app(
 
     # Admin-only control commands
     app.add_handler(CommandHandler("menu", handlers.handle_menu))
+    app.add_handler(CommandHandler(["report", "pdf"], handlers.handle_report))
     app.add_handler(CommandHandler("delays", handlers.handle_delays))
     app.add_handler(CommandHandler("set_olt_delay", handlers.handle_set_olt_delay))
     app.add_handler(CommandHandler("set_group_delay", handlers.handle_set_group_delay))
@@ -179,6 +181,12 @@ def build_telegram_app(
         CallbackQueryHandler(
             handlers.handle_menu_callback,
             pattern=r"^menu:",
+        )
+    )
+    app.add_handler(
+        CallbackQueryHandler(
+            handlers.handle_report_callback,
+            pattern=r"^report:",
         )
     )
 

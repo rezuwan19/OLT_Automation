@@ -11,3 +11,4 @@ routeros-api>=0.18.1
 netmiko>=4.4.0
 httpx>=0.27.0
 python-telegram-bot>=22.0
+reportlab>=4.2.0

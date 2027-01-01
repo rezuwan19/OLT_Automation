@@ -3,16 +3,19 @@
 from __future__ import annotations
 
 import asyncio
+import io
 import logging
 import random
+import re
 import secrets
 import time
 from collections.abc import Awaitable, Callable
+from datetime import UTC, datetime
 from html import escape
 from typing import Any
 
 from sqlalchemy import func, select
-from telegram import InlineKeyboardButton, InlineKeyboardMarkup, Update
+from telegram import InlineKeyboardButton, InlineKeyboardMarkup, InputFile, Update
 from telegram.constants import ParseMode
 from telegram.error import NetworkError, TelegramError, TimedOut
 from telegram.ext import ContextTypes
@@ -21,6 +24,7 @@ from olt_auto.config import settings
 from olt_auto.db.models import OLT, Onu, PppUser, TelegramGroup
 from olt_auto.db.repository import (
     get_group_allowed_vlans,
+    get_olt_pon_report_data,
     get_telegram_group,
     is_zero_latency_label,
     list_mikrotik_routers,
@@ -39,6 +43,7 @@ from olt_auto.db.repository import (
 from olt_auto.db.session import async_session_scope
 from olt_auto.drivers.registry import list_supported_brands, normalize_brand_key
 from olt_auto.services.lookup_service import DbUserLookupResult, LookupService
+from olt_auto.services.pdf_report import build_olt_pon_pdf
 from olt_auto.services.sync_service import SyncService
 from olt_auto.telegram.formatter import (
     format_groups_list,
@@ -213,6 +218,7 @@ class TelegramBotHandlers:
                 "• <code>/mikrotiks</code> — List registered MikroTik routers\n\n"
                 "<b>Sync &amp; System:</b>\n"
                 "• <code>/menu</code> — Admin quick-action panel\n"
+                "• <code>/report [olt_name] [pon_no]</code> — Export OLT / PON PDF report\n"
                 "• <code>/delays</code> — View all OLT/Group latency settings\n"
                 "• <code>/sync</code> — Trigger full MikroTik + OLT sync\n"
                 "• <code>/status</code> — System &amp; DB summary\n\n"
@@ -1172,6 +1178,181 @@ class TelegramBotHandlers:
             f"(<code>{escape(field)}</code> → <code>{escape(display_val)}</code>)",
         )
 
+    async def _send_olt_pon_pdf(
+        self,
+        update: Update,
+        olt_name_or_id: str | int,
+        *,
+        pon_index: int | None = None,
+    ) -> None:
+        """Build an OLT/PON PDF from local DB and send it to the Admin chat."""
+        async with self._session_factory() as session:
+            report = await get_olt_pon_report_data(
+                session,
+                olt_name_or_id,
+                pon_index=pon_index,
+            )
+
+        if report is None:
+            await self._reply_html(
+                update,
+                f"❓ OLT <code>{escape(str(olt_name_or_id))}</code> not found.",
+            )
+            return
+
+        if pon_index is not None and pon_index not in report.rows_by_pon:
+            pons_str = ", ".join(str(p) for p in report.available_pons) or "none"
+            await self._reply_html(
+                update,
+                f"❓ No ONUs found on <b>{escape(report.olt_name)}</b> PON <code>{pon_index}</code>.\n"
+                f"Available PONs: <code>{escape(pons_str)}</code>",
+            )
+            return
+
+        pdf_bytes = await asyncio.to_thread(build_olt_pon_pdf, report)
+        safe_olt = re.sub(r"[^A-Za-z0-9_-]+", "_", report.olt_name).strip("_") or "OLT"
+        scope_slug = f"PON{pon_index}" if pon_index is not None else "ALL_PONS"
+        date_slug = datetime.now(UTC).strftime("%Y%m%d")
+        filename = f"{safe_olt}_{scope_slug}_{date_slug}.pdf"
+
+        all_rows = [r for rows in report.rows_by_pon.values() for r in rows]
+        online_cnt = sum(1 for r in all_rows if r.oper_status.lower() == "up")
+        matched_cnt = sum(1 for r in all_rows if r.pppoe_username)
+        scope_label = f"PON {pon_index}" if pon_index is not None else "Full OLT (All PONs)"
+        caption = (
+            f"📄 <b>{escape(report.olt_name)} — {scope_label}</b>\n"
+            f"• ONUs: <code>{len(all_rows)}</code> (<code>{online_cnt}</code> online, "
+            f"<code>{len(all_rows) - online_cnt}</code> offline)\n"
+            f"• Matched PPPoE Users: <code>{matched_cnt}</code>"
+        )
+
+        message = update.effective_message
+        if message is not None:
+            await message.reply_document(
+                document=InputFile(io.BytesIO(pdf_bytes), filename=filename),
+                caption=caption,
+                parse_mode=ParseMode.HTML,
+            )
+
+    async def handle_report(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only: `/report [olt_name_or_id] [pon_number]` for PDF OLT/PON exports."""
+        if not await self._require_admin(update):
+            return
+
+        args = context.args or []
+        if len(args) >= 1:
+            target_olt = args[0].strip()
+            pon_num: int | None = None
+            if len(args) >= 2:
+                raw_pon = args[1].strip().lower().removeprefix("pon")
+                if raw_pon != "all":
+                    try:
+                        pon_num = int(raw_pon)
+                    except ValueError:
+                        await self._reply_html(
+                            update,
+                            "⚠️ Usage: <code>/report [olt_name_or_id] [pon_number|all]</code>",
+                        )
+                        return
+            await self._send_olt_pon_pdf(update, target_olt, pon_index=pon_num)
+            return
+
+        # No arguments -> interactive OLT selector keyboard
+        async with self._session_factory() as session:
+            olts = await list_olts(session)
+
+        if not olts:
+            await self._reply_html(update, "📄 No OLTs configured yet. Add an OLT first.")
+            return
+
+        rows: list[list[InlineKeyboardButton]] = []
+        for olt in olts:
+            rows.append(
+                [
+                    InlineKeyboardButton(
+                        f"📡 {olt.name} ({olt.brand})",
+                        callback_data=f"report:olt:{olt.id}",
+                    )
+                ]
+            )
+        await self._reply_html(
+            update,
+            "📄 <b>OLT / PON PDF Report</b>\nSelect an OLT below (or run <code>/report &lt;olt&gt; [pon]</code>):",
+            reply_markup=InlineKeyboardMarkup(rows),
+        )
+
+    async def handle_report_callback(
+        self,
+        update: Update,
+        context: ContextTypes.DEFAULT_TYPE,
+    ) -> None:
+        """Admin-only callback handler for `report:olt:<id>` and `report:pdf:<id>:<all|pon>`."""
+        del context
+        query = update.callback_query
+        if query is None or not query.data:
+            return
+
+        if not self._is_admin_chat(update):
+            await query.answer("Unauthorized. Admin access required.", show_alert=True)
+            return
+
+        await query.answer()
+        parts = query.data.split(":")
+        if len(parts) < 3:
+            return
+
+        action = parts[1]
+        if action == "olt":
+            try:
+                olt_id = int(parts[2])
+            except ValueError:
+                return
+            async with self._session_factory() as session:
+                report = await get_olt_pon_report_data(session, olt_id)
+            if report is None:
+                await self._reply_html(update, "❓ OLT not found.")
+                return
+
+            kb_rows: list[list[InlineKeyboardButton]] = [
+                [
+                    InlineKeyboardButton(
+                        f"📄 Full OLT — All PONs ({sum(len(v) for v in report.rows_by_pon.values())} ONUs)",
+                        callback_data=f"report:pdf:{olt_id}:all",
+                    )
+                ]
+            ]
+            pon_buttons: list[InlineKeyboardButton] = []
+            for p in report.available_pons:
+                cnt = len(report.rows_by_pon.get(p, []))
+                pon_buttons.append(
+                    InlineKeyboardButton(
+                        f"PON {p} ({cnt})",
+                        callback_data=f"report:pdf:{olt_id}:{p}",
+                    )
+                )
+            for idx in range(0, len(pon_buttons), 2):
+                kb_rows.append(pon_buttons[idx : idx + 2])
+
+            await self._reply_html(
+                update,
+                f"📡 <b>{escape(report.olt_name)}</b> — Choose <b>Full OLT</b> or a specific <b>PON Port</b>:",
+                reply_markup=InlineKeyboardMarkup(kb_rows),
+            )
+            return
+
+        if action == "pdf" and len(parts) >= 4:
+            try:
+                olt_id = int(parts[2])
+            except ValueError:
+                return
+            pon_arg = parts[3]
+            pon_num = None if pon_arg == "all" else int(pon_arg)
+            await self._send_olt_pon_pdf(update, olt_id, pon_index=pon_num)
+
     async def handle_menu(
         self,
         update: Update,
@@ -1197,7 +1378,8 @@ class TelegramBotHandlers:
                     InlineKeyboardButton("⚙️ Latency Settings", callback_data="menu:delays"),
                 ],
                 [
-                    InlineKeyboardButton("❓ Admin Commands Help", callback_data="menu:help"),
+                    InlineKeyboardButton("📄 PDF Reports", callback_data="menu:report"),
+                    InlineKeyboardButton("❓ Admin Help", callback_data="menu:help"),
                 ],
             ]
         )
@@ -1232,6 +1414,7 @@ class TelegramBotHandlers:
             "mikrotiks": self.handle_mikrotiks,
             "groups": self.handle_groups,
             "delays": self.handle_delays,
+            "report": self.handle_report,
             "status": self.handle_status,
             "help": self.handle_start_or_help,
         }

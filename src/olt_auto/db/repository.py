@@ -71,6 +71,37 @@ class OnuLookupResult:
     match_source: str
 
 
+@dataclass(slots=True)
+class PonOnuReportRow:
+    """Single ONU row with matched PPPoE username and optical metrics for PDF reports."""
+
+    pon_index: int
+    onu_num: int
+    onu_mac: str
+    onu_name: str | None
+    pppoe_username: str | None
+    oper_status: str
+    distance_m: int | None
+    rx_power_dbm: float | None
+    tx_power_dbm: float | None
+    temperature_c: float | None
+    last_reading_at: datetime | None
+
+
+@dataclass(slots=True)
+class OltReportData:
+    """Structured OLT / PON report dataset grouped by PON index."""
+
+    olt_id: int
+    olt_name: str
+    brand: str
+    host: str
+    last_sync_at: datetime | None
+    pon_filter: int | None
+    available_pons: list[int]
+    rows_by_pon: dict[int, list[PonOnuReportRow]]
+
+
 def _has_optical_metrics(record: OnuRecord) -> bool:
     """Return True when at least one optical metric is present on an OnuRecord."""
     return any(
@@ -979,3 +1010,103 @@ async def list_mikrotik_routers(
         stmt = stmt.where(MikrotikRouter.is_active.is_(True))
     res = await session.execute(stmt)
     return list(res.scalars().all())
+
+
+async def get_olt_pon_report_data(
+    session: AsyncSession,
+    olt_name_or_id: str | int,
+    *,
+    pon_index: int | None = None,
+) -> OltReportData | None:
+    """Load all ONUs, matched PPPoE usernames, and latest optical readings for an OLT/PON."""
+    olt = await _find_by_name_or_id(session, OLT, olt_name_or_id)
+    if olt is None:
+        return None
+
+    all_onus = (
+        await session.execute(
+            select(Onu)
+            .where(Onu.olt_id == olt.id)
+            .order_by(Onu.pon_index.asc(), Onu.onu_num.asc())
+        )
+    ).scalars().all()
+
+    available_pons = sorted({o.pon_index for o in all_onus})
+    target_onus = (
+        [o for o in all_onus if o.pon_index == pon_index]
+        if pon_index is not None
+        else list(all_onus)
+    )
+
+    # Map normalized MAC -> PPPoE username (prefer online users when duplicate MAC exists)
+    ppp_rows = (await session.execute(select(PppUser))).scalars().all()
+    mac_to_ppp: dict[str, tuple[str, bool]] = {}
+    for pu in ppp_rows:
+        if not pu.mac_address:
+            continue
+        mac = pu.mac_address.lower()
+        existing = mac_to_ppp.get(mac)
+        if existing is None or (pu.online and not existing[1]):
+            mac_to_ppp[mac] = (pu.username, pu.online)
+
+    # Map onu_id -> matched PPPoE username via MacBinding
+    bindings = (
+        await session.execute(select(MacBinding).where(MacBinding.olt_id == olt.id))
+    ).scalars().all()
+    onu_id_to_ppp: dict[int, str] = {}
+    for binding in bindings:
+        if binding.onu_id is None:
+            continue
+        match = mac_to_ppp.get(binding.learned_mac.lower())
+        if match is not None:
+            onu_id_to_ppp.setdefault(binding.onu_id, match[0])
+
+    # Load latest optical reading per ONU
+    onu_ids = [o.id for o in target_onus]
+    latest_by_onu: dict[int, OpticalReading] = {}
+    if onu_ids:
+        readings = (
+            await session.execute(
+                select(OpticalReading)
+                .where(OpticalReading.onu_id.in_(onu_ids))
+                .order_by(OpticalReading.recorded_at.desc(), OpticalReading.id.desc())
+            )
+        ).scalars().all()
+        for rd in readings:
+            if rd.onu_id not in latest_by_onu:
+                latest_by_onu[rd.onu_id] = rd
+
+    rows_by_pon: dict[int, list[PonOnuReportRow]] = {}
+    for onu in target_onus:
+        pppoe_user = onu_id_to_ppp.get(onu.id)
+        if pppoe_user is None and onu.onu_mac:
+            m = mac_to_ppp.get(onu.onu_mac.lower())
+            if m is not None:
+                pppoe_user = m[0]
+
+        reading = latest_by_onu.get(onu.id)
+        row = PonOnuReportRow(
+            pon_index=onu.pon_index,
+            onu_num=onu.onu_num,
+            onu_mac=onu.onu_mac or "",
+            onu_name=onu.name,
+            pppoe_username=pppoe_user,
+            oper_status=onu.oper_status or "unknown",
+            distance_m=onu.distance_m,
+            rx_power_dbm=reading.rx_power_dbm if reading is not None else None,
+            tx_power_dbm=reading.tx_power_dbm if reading is not None else None,
+            temperature_c=reading.temperature_c if reading is not None else None,
+            last_reading_at=reading.recorded_at if reading is not None else None,
+        )
+        rows_by_pon.setdefault(onu.pon_index, []).append(row)
+
+    return OltReportData(
+        olt_id=olt.id,
+        olt_name=olt.name,
+        brand=olt.brand,
+        host=olt.host,
+        last_sync_at=olt.last_sync_at,
+        pon_filter=pon_index,
+        available_pons=available_pons,
+        rows_by_pon=rows_by_pon,
+    )

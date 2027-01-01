@@ -1011,6 +1011,7 @@ async def test_admin_menu_command_and_callbacks(
         "menu:mikrotiks",
         "menu:groups",
         "menu:delays",
+        "menu:report",
         "menu:help",
     }
 

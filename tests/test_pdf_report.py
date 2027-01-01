@@ -185,3 +185,91 @@ async def test_olt_and_pon_pdf_report_generation_and_admin_only_telegram(tmp_pat
     assert "PON 1" in caption
 
     await engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_cdata_nibble_pon_index_mapping(tmp_path: Path) -> None:
+    """C-Data OLTs store PON 1..4 as 0, 16, 32, 48; report data must map them to 1..4."""
+    db_file = tmp_path / "cdata_report.db"
+    engine = create_async_engine_from_url(f"sqlite:///{db_file}")
+    await init_db_async(engine)
+    session_factory = async_sessionmaker(bind=engine, class_=AsyncSession, expire_on_commit=False)
+
+    @asynccontextmanager
+    async def session_scope():
+        async with session_factory() as s, s.begin():
+            yield s
+
+    async with session_scope() as session:
+        olt = OLT(
+            name="KARIBUL-1",
+            brand="cdata_epon",
+            technology="epon",
+            host="10.0.0.2",
+            snmp_port=161,
+            snmp_community_ro="public",
+        )
+        session.add(olt)
+        await session.flush()
+
+        await upsert_full_scrape(
+            session,
+            olt.id,
+            pon_ports=[],
+            onus=[
+                OnuRecord(
+                    device_index=21495809,
+                    card_index=1,
+                    pon_index=0,
+                    onu_num=1,
+                    onu_mac="6c:68:a4:6f:8d:2c",
+                    name="epon 0/1/1 onu 1",
+                    oper_status="up",
+                    rx_power_dbm=-19.5,
+                ),
+                OnuRecord(
+                    device_index=21499905,
+                    card_index=1,
+                    pon_index=16,
+                    onu_num=1,
+                    onu_mac="4c:46:d1:1d:9e:b4",
+                    name="epon 0/1/2 onu 1",
+                    oper_status="up",
+                    rx_power_dbm=-21.0,
+                ),
+                OnuRecord(
+                    device_index=21504001,
+                    card_index=1,
+                    pon_index=32,
+                    onu_num=1,
+                    onu_mac="4c:46:d1:1d:cc:a4",
+                    name="epon 0/1/3 onu 1",
+                    oper_status="up",
+                    rx_power_dbm=-22.5,
+                ),
+                OnuRecord(
+                    device_index=21508097,
+                    card_index=1,
+                    pon_index=48,
+                    onu_num=1,
+                    onu_mac="b4:64:15:c4:e7:54",
+                    name="epon 0/1/4 onu 1",
+                    oper_status="up",
+                    rx_power_dbm=-23.5,
+                ),
+            ],
+            mac_bindings=[],
+        )
+
+    async with session_scope() as session:
+        full_data = await get_olt_pon_report_data(session, "KARIBUL-1")
+        pon1_data = await get_olt_pon_report_data(session, "KARIBUL-1", pon_index=1)
+        pon4_data = await get_olt_pon_report_data(session, "KARIBUL-1", pon_index=4)
+
+    assert full_data is not None
+    assert full_data.available_pons == [1, 2, 3, 4]
+    assert pon1_data is not None and len(pon1_data.rows_by_pon[1]) == 1
+    assert pon4_data is not None and len(pon4_data.rows_by_pon[4]) == 1
+    assert build_olt_pon_pdf(pon1_data).startswith(b"%PDF-")
+
+    await engine.dispose()

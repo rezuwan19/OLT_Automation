@@ -1012,6 +1012,29 @@ async def list_mikrotik_routers(
     return list(res.scalars().all())
 
 
+_CDATA_ONU_PON_RE = re.compile(r"(?i)\bepon\s+\d+/\d+/(\d+)\b")
+
+
+def _resolve_report_pon_number(
+    brand: str,
+    raw_pon_index: int,
+    onu_name: str | None = None,
+) -> int:
+    """Convert vendor-encoded ``Onu.pon_index`` into a human-friendly 1-based PON number.
+
+    C-Data FD1104/FD1204 EPON encodes PON 1..4 in the upper nibble of byte 2 of
+    ``EponDeviceIndex`` (``0, 16, 32, 48``) while naming ONUs ``epon 0/1/<pon> onu <n>``.
+    """
+    if brand == "cdata_epon":
+        if onu_name:
+            m = _CDATA_ONU_PON_RE.search(onu_name)
+            if m:
+                return int(m.group(1))
+        if raw_pon_index == 0 or (raw_pon_index >= 16 and raw_pon_index % 16 == 0):
+            return (raw_pon_index >> 4) + 1
+    return raw_pon_index
+
+
 async def get_olt_pon_report_data(
     session: AsyncSession,
     olt_name_or_id: str | int,
@@ -1031,11 +1054,17 @@ async def get_olt_pon_report_data(
         )
     ).scalars().all()
 
-    available_pons = sorted({o.pon_index for o in all_onus})
-    target_onus = (
-        [o for o in all_onus if o.pon_index == pon_index]
+    onu_with_pon = [
+        (_resolve_report_pon_number(olt.brand, o.pon_index, o.name), o)
+        for o in all_onus
+    ]
+    onu_with_pon.sort(key=lambda pair: (pair[0], pair[1].onu_num))
+
+    available_pons = sorted({display_pon for display_pon, _ in onu_with_pon})
+    target_pairs = (
+        [(dp, o) for dp, o in onu_with_pon if dp == pon_index]
         if pon_index is not None
-        else list(all_onus)
+        else onu_with_pon
     )
 
     # Map normalized MAC -> PPPoE username (prefer online users when duplicate MAC exists)
@@ -1062,7 +1091,7 @@ async def get_olt_pon_report_data(
             onu_id_to_ppp.setdefault(binding.onu_id, match[0])
 
     # Load latest optical reading per ONU
-    onu_ids = [o.id for o in target_onus]
+    onu_ids = [o.id for _, o in target_pairs]
     latest_by_onu: dict[int, OpticalReading] = {}
     if onu_ids:
         readings = (
@@ -1077,7 +1106,7 @@ async def get_olt_pon_report_data(
                 latest_by_onu[rd.onu_id] = rd
 
     rows_by_pon: dict[int, list[PonOnuReportRow]] = {}
-    for onu in target_onus:
+    for display_pon, onu in target_pairs:
         pppoe_user = onu_id_to_ppp.get(onu.id)
         if pppoe_user is None and onu.onu_mac:
             m = mac_to_ppp.get(onu.onu_mac.lower())
@@ -1086,7 +1115,7 @@ async def get_olt_pon_report_data(
 
         reading = latest_by_onu.get(onu.id)
         row = PonOnuReportRow(
-            pon_index=onu.pon_index,
+            pon_index=display_pon,
             onu_num=onu.onu_num,
             onu_mac=onu.onu_mac or "",
             onu_name=onu.name,
@@ -1098,7 +1127,7 @@ async def get_olt_pon_report_data(
             temperature_c=reading.temperature_c if reading is not None else None,
             last_reading_at=reading.recorded_at if reading is not None else None,
         )
-        rows_by_pon.setdefault(onu.pon_index, []).append(row)
+        rows_by_pon.setdefault(display_pon, []).append(row)
 
     return OltReportData(
         olt_id=olt.id,

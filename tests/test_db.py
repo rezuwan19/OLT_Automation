@@ -279,9 +279,9 @@ async def test_upsert_full_scrape_and_mac_lookup(tmp_path) -> None:
         assert after_targeted.latest_reading.source == "targeted_get"
         assert after_targeted.latest_reading.rx_power_dbm == pytest.approx(-18.75)
 
-        # Ensure no duplicate ports/onus/bindings were created
+        # Ensure no duplicate ports/onus/bindings were created and stale ONUs were pruned
         assert len((await session.execute(select(PonPort))).scalars().all()) == 1
-        assert len((await session.execute(select(Onu))).scalars().all()) == 2
+        assert len((await session.execute(select(Onu))).scalars().all()) == 1
         assert len((await session.execute(select(MacBinding))).scalars().all()) == 1
         assert len((await session.execute(select(OpticalReading))).scalars().all()) == 3
 

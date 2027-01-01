@@ -272,4 +272,32 @@ async def test_cdata_nibble_pon_index_mapping(tmp_path: Path) -> None:
     assert pon4_data is not None and len(pon4_data.rows_by_pon[4]) == 1
     assert build_olt_pon_pdf(pon1_data).startswith(b"%PDF-")
 
+    # Re-sync with PON 4 ONU removed -> stale ONU must be pruned from DB
+    async with session_scope() as session:
+        await upsert_full_scrape(
+            session,
+            olt.id,
+            pon_ports=[],
+            onus=[
+                OnuRecord(
+                    device_index=21495809,
+                    card_index=1,
+                    pon_index=0,
+                    onu_num=1,
+                    onu_mac="6c:68:a4:6f:8d:2c",
+                    name="epon 0/1/1 onu 1",
+                    oper_status="up",
+                    rx_power_dbm=-19.5,
+                ),
+            ],
+            mac_bindings=[],
+        )
+
+    async with session_scope() as session:
+        after_prune = await get_olt_pon_report_data(session, "KARIBUL-1")
+
+    assert after_prune is not None
+    assert after_prune.available_pons == [1]
+    assert len(after_prune.rows_by_pon[1]) == 1
+
     await engine.dispose()

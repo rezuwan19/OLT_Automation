@@ -208,13 +208,15 @@ async def upsert_full_scrape(
     await session.flush()
     port_id_map = {key: port.id for key, port in port_map.items()}
 
-    # 2. Upsert ONUs
+    # 2. Upsert ONUs (and prune ONUs that were deleted from the OLT since last sync)
     existing_onus_res = await session.execute(select(Onu).where(Onu.olt_id == olt_id))
     onu_map: dict[int, Onu] = {o.device_index: o for o in existing_onus_res.scalars().all()}
+    seen_device_indices: set[int] = set()
     upserted_onu_records: list[tuple[Onu, OnuRecord]] = []
     onus_synced = 0
 
     for rec in onus:
+        seen_device_indices.add(rec.device_index)
         pon_port_id = port_id_map.get((rec.card_index, rec.pon_index))
         onu = onu_map.get(rec.device_index)
         if onu is None:
@@ -232,6 +234,22 @@ async def upsert_full_scrape(
         upserted_onu_records.append((onu, rec))
         onus_synced += 1
 
+    if seen_device_indices:
+        stale_device_indices = [
+            dev_idx for dev_idx in onu_map if dev_idx not in seen_device_indices
+        ]
+        if stale_device_indices:
+            stale_onu_ids = [onu_map[dev_idx].id for dev_idx in stale_device_indices]
+            await session.execute(
+                delete(OpticalReading).where(OpticalReading.onu_id.in_(stale_onu_ids))
+            )
+            await session.execute(
+                delete(MacBinding).where(MacBinding.onu_id.in_(stale_onu_ids))
+            )
+            await session.execute(delete(Onu).where(Onu.id.in_(stale_onu_ids)))
+            for dev_idx in stale_device_indices:
+                onu_map.pop(dev_idx, None)
+
     await session.flush()
     onu_id_map = {device_index: onu.id for device_index, onu in onu_map.items()}
 
@@ -242,13 +260,14 @@ async def upsert_full_scrape(
             session.add(_build_optical_reading(onu.id, rec, source="full_sync", recorded_at=now))
             readings_recorded += 1
 
-    # 4. Upsert MAC bindings
+    # 4. Upsert MAC bindings (and prune bindings no longer learned on the OLT)
     existing_bindings_res = await session.execute(
         select(MacBinding).where(MacBinding.olt_id == olt_id)
     )
     binding_map: dict[str, MacBinding] = {
         b.learned_mac: b for b in existing_bindings_res.scalars().all()
     }
+    seen_macs: set[str] = set()
     macs_synced = 0
 
     for rec in mac_bindings:
@@ -261,6 +280,7 @@ async def upsert_full_scrape(
         if onu_id is None:
             continue
 
+        seen_macs.add(normalized_mac)
         binding = binding_map.get(normalized_mac)
         if binding is None:
             binding = MacBinding(
@@ -281,6 +301,15 @@ async def upsert_full_scrape(
             binding.source = rec.source
             binding.last_seen_at = now
         macs_synced += 1
+
+    if seen_macs:
+        stale_binding_ids = [
+            b.id for mac, b in binding_map.items() if mac not in seen_macs
+        ]
+        if stale_binding_ids:
+            await session.execute(
+                delete(MacBinding).where(MacBinding.id.in_(stale_binding_ids))
+            )
 
     # 5. Touch OLT last_sync_at
     olt = await session.get(OLT, olt_id)
